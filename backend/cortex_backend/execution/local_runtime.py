@@ -21,6 +21,7 @@ from collections.abc import Mapping
 import logging
 import hmac
 import json
+import re
 import shutil
 from threading import Event, Lock, Thread
 import time
@@ -61,6 +62,7 @@ from .local_scratch_attempt import (
 from .models import ExecutionJob, TerminalExecutionStatus
 from .recipe_coordinator import (
     RECIPE_IMAGE_PROFILE,
+    ExecutionShutdownIncomplete,
     RecipeExecutionCoordinator,
     RecipeExecutionError,
     RecipeImageRequest,
@@ -89,6 +91,8 @@ from .scratch_compute import (
 
 
 _LOGGER = logging.getLogger("cortex.execution.local_runtime")
+# Run workspaces are named by job id; anything else in the directory is left.
+_CODE_WORKSPACE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
 _CODE_WORDING = UnsuccessfulJobWording(
     cancelled_event="code.cancelled",
@@ -139,6 +143,9 @@ class LocalExecutionCoordinator:
         self._supervisor_lease_active = False
         self._supervisor_stop_event = Event()
         self._supervisor_thread: Thread | None = None
+        # Set by a shutdown that timed out with work still running; only a
+        # later shutdown that completes clears it.
+        self._stopping = False
         self._scratch_lock = Lock()
         self._scratch_threads: dict[str, Thread] = {}
         self._scratch_cancel_events: dict[str, Event] = {}
@@ -256,6 +263,14 @@ class LocalExecutionCoordinator:
                 reason=request.intent_summary.strip(),
             )
         except Exception as exc:
+            if isinstance(exc, ApprovalTransitionError):
+                # Stop can land between admitting the job and writing its
+                # approval; the repository then refuses the approval. Finish
+                # the cancellation here, because no worker exists yet to do it.
+                current = self.repository.get_job(job.job_id, owner=request.owner)
+                if current is not None and current.status in {"cancelling", "cancelled"}:
+                    self._finish_code_failure(job.job_id, Event(), "cancelled")
+                    return self.repository.get_job(job.job_id, owner=request.owner) or current
             try:
                 self.repository.transition(
                     job.job_id,
@@ -305,6 +320,40 @@ class LocalExecutionCoordinator:
             raise
         except (OSError, RuntimeError):
             raise CodeExecutionError("workspace_invalid") from None
+
+    def _sweep_abandoned_code_workspaces(self, *, limit: int = 1000) -> None:
+        """Remove run workspaces whose job is finished or gone.
+
+        A run removes its own workspace when it ends, but a crash after the
+        result committed, or a removal that failed once (a file briefly
+        locked), left the directory behind for good: no recovery path visits
+        a finished job, and the artifact sweep skips this reserved directory.
+        Startup is when nothing can be running for any job, so it is when
+        these are collected. A workspace of an unfinished job is left alone;
+        its relaunch resets it. Bounded, and best-effort per entry.
+        """
+
+        root = self.repository.artifact_root / ".code_workspaces"
+        try:
+            if not root.is_dir() or root.is_symlink() or getattr(root, "is_junction", lambda: False)():
+                return
+            entries = []
+            for entry in root.iterdir():
+                entries.append(entry)
+                if len(entries) >= limit:
+                    break
+        except OSError:
+            return
+        for entry in entries:
+            job_id = entry.name
+            if not _CODE_WORKSPACE_NAME.fullmatch(job_id):
+                continue
+            try:
+                job = self.repository.get_job(job_id)
+            except Exception:
+                continue
+            if job is None or job.status in TerminalExecutionStatus:
+                self._discard_stale_code_workspace(job_id)
 
     def _discard_stale_code_workspace(self, job_id: str) -> None:
         """Remove a workspace left by an earlier attempt for a job whose approval was refused.
@@ -385,9 +434,14 @@ class LocalExecutionCoordinator:
                         owner=owner,
                         decision="denied",
                     )
-                except Exception:
+                    return self.repository.get_job(job_id, owner=owner) or job
+                except ApprovalTransitionError:
+                    # The snapshot above is stale: another client approved
+                    # (or the job ended) after it was read. Stop must still
+                    # win over an approval that has not launched anything, so
+                    # fall through to the ordinary cancellation below instead
+                    # of reporting success without cancelling.
                     pass
-                return self.repository.get_job(job_id, owner=owner) or job
             with self._code_lock:
                 code_event = self._code_cancel_events.get(job_id)
                 code_attempt = self._code_attempts.get(job_id)
@@ -399,6 +453,8 @@ class LocalExecutionCoordinator:
         return self.repository.request_cancel(job_id)
 
     def startup_recover(self) -> list[str]:
+        if self._stopping:
+            raise RuntimeError("Execution supervisor is still stopping.")
         if self._supervisor_lease_active:
             return []
         existing_thread = self._supervisor_thread
@@ -420,8 +476,13 @@ class LocalExecutionCoordinator:
         )
         self._supervisor_lease_active = True
         try:
-            recovered = self.repository.recover_expired_leases()
+            # This coordinator has just taken exclusive supervisor ownership
+            # and has launched nothing, so every job lease left in the store
+            # belongs to a process that is gone -- even one that has not
+            # expired yet because Cortex was reopened quickly.
+            recovered = self.repository.recover_expired_leases(include_live=True)
             self.repository.expire_approvals()
+            self._sweep_abandoned_code_workspaces()
             self._recipe.recover_jobs(recovered)
             for job_id in recovered:
                 job = self.repository.get_job(job_id)
@@ -440,12 +501,21 @@ class LocalExecutionCoordinator:
                     self._discard_stale_code_workspace(job.job_id)
             try:
                 owner = self.repository.installation_principal_id
-                for job in self.repository.list_jobs(
-                    owner=owner,
-                    include_terminal=False,
-                    limit=200,
-                ):
-                    if job.profile == CODE_EXECUTION_PROFILE:
+                recovered_ids = set(recovered)
+                # Every unfinished job, not a capped listing: one left out has
+                # no worker to wait for its approval or to run it.
+                for job in self.repository.nonterminal_jobs(owner=owner):
+                    if job.job_id not in recovered_ids and job.profile in {
+                        SCRATCH_COMPUTE_PROFILE,
+                        RECIPE_IMAGE_PROFILE,
+                    }:
+                        # Admitted but never leased: interrupted before its
+                        # worker claimed it, so no lease recovery found it.
+                        if job.profile == SCRATCH_COMPUTE_PROFILE:
+                            self._recover_scratch(job)
+                        else:
+                            self._recipe.recover_jobs([job.job_id])
+                    elif job.profile == CODE_EXECUTION_PROFILE:
                         # Relaunching only re-enters the approval gate. A job
                         # approved before this restart is refused there and
                         # cancelled as approval_expired; one still pending
@@ -536,26 +606,36 @@ class LocalExecutionCoordinator:
             code_attempt.cancel()
         for thread in code_threads:
             thread.join(timeout=max(0.0, deadline - time.monotonic()))
-        self._recipe.shutdown(timeout=max(0.0, deadline - time.monotonic()))
+        recipe_stopped = True
+        try:
+            self._recipe.shutdown(timeout=max(0.0, deadline - time.monotonic()))
+        except ExecutionShutdownIncomplete:
+            recipe_stopped = False
         if supervisor_thread is not None:
             supervisor_thread.join(timeout=max(0.0, deadline - time.monotonic()))
         supervisor_stopped = supervisor_thread is None or not supervisor_thread.is_alive()
         self._supervisor_thread = None if supervisor_stopped else supervisor_thread
+        workers_stopped = recipe_stopped and not any(
+            thread.is_alive() for thread in (*threads, *code_threads)
+        )
+        if not (workers_stopped and supervisor_stopped):
+            # A worker still unwinding can still write to the store, and a
+            # renewal still inside SQLite can recreate a released lease. Keep
+            # the supervisor lease (it expires on its own if nothing renews it)
+            # and report the stop as incomplete, so the lifecycle keeps this
+            # coordinator and refuses to build another over the same store.
+            # Calling shutdown again retries.
+            _LOGGER.warning(
+                "Cortex execution runtime did not stop before the shutdown timeout."
+            )
+            self._stopping = True
+            raise ExecutionShutdownIncomplete("execution workers are still stopping")
         if self._supervisor_lease_active:
-            if supervisor_stopped:
-                self.repository.release_supervisor_lease(
-                    lease_owner=self._supervisor_owner
-                )
-            else:
-                # Releasing while a renewal is still inside SQLite can race:
-                # the late renewal may recreate a supposedly released lease.
-                # Leave the record to expire instead of opening split-brain
-                # recovery; the stop event makes the thread exit afterward.
-                _LOGGER.warning(
-                    "Cortex execution supervisor did not stop before shutdown timeout; "
-                    "its lease will expire naturally."
-                )
+            self.repository.release_supervisor_lease(
+                lease_owner=self._supervisor_owner
+            )
             self._supervisor_lease_active = False
+        self._stopping = False
 
     def _start_supervisor_heartbeat(self) -> None:
         thread = self._supervisor_thread
@@ -642,7 +722,14 @@ class LocalExecutionCoordinator:
             # in between wakes the wait below instead of being slept through.
             seen = changes.version
             current = self.repository.get_job(job_id)
-            if current is None or current.approval_state != "pending" or cancel_event.is_set():
+            if (
+                current is None
+                or current.approval_state != "pending"
+                or cancel_event.is_set()
+                # A durable Stop that this thread's event never saw (it came
+                # before the event existed) ends the wait as well.
+                or current.status in {"cancelling", "cancelled"}
+            ):
                 return current
             remaining = self.repository.pending_approval_seconds(job_id)
             timeout = _APPROVAL_RECHECK_SECONDS
@@ -987,7 +1074,10 @@ class LocalExecutionCoordinator:
         except ScratchComputeError as exc:
             self._finish_scratch_failure(job_id, cancel_event, exc.code)
         except LeaseConflict:
-            self._fail_scratch_recovery(job_id, "lease_unavailable")
+            # Another live coordinator owns this job (the same rule as
+            # _run_code). This attempt never held it, so it must not write a
+            # failure over that coordinator's eventual result.
+            return
         except ExecutionTransitionConflict:
             # Cancellation committed while this attempt was starting; the store
             # refused the "running" write. See _run_code for the reasoning.

@@ -29,6 +29,12 @@ describe("useChatStore", () => {
     expect(useChatStore.getState().chats).toEqual([]);
   });
 
+  it("upsertChatSummary takes an explicit null group as ungrouped (#690)", () => {
+    useChatStore.getState().setChats([{ id: "a", title: "Alpha", timestamp: "t1", group_id: "g1" }]);
+    useChatStore.getState().upsertChatSummary({ id: "a", title: "Alpha", timestamp: "t2", group_id: null, messages: [] });
+    expect(useChatStore.getState().chats).toEqual([{ id: "a", title: "Alpha", timestamp: "t2", group_id: null }]);
+  });
+
   it("upsertChatSummary prepends a new chat and dedupes an existing id", () => {
     useChatStore.getState().setChats([{ id: "a", title: "Alpha", timestamp: "t1", group_id: "g1" }]);
     useChatStore.getState().upsertChatSummary({ id: "b", title: "Beta", timestamp: "t2", messages: [] });
@@ -303,5 +309,24 @@ describe("useChatStore", () => {
       useChatStore.getState().dismissProposedMemory("m-1", "Lives in Oslo.");
       expect(useChatStore.getState().proposedMemoriesByMessage).toEqual({});
     });
+  });
+
+  it("keeps Stopping when buffered output arrives after Stop (#673)", () => {
+    const store = useChatStore.getState();
+    store.beginGeneration("job-stop", "thread-stop");
+    useChatStore.getState().appendContentToken("job-stop", "Hel");
+    useChatStore.getState().markStopping("job-stop");
+
+    useChatStore.getState().appendContentToken("job-stop", "lo");
+    useChatStore.getState().appendThinkingToken("job-stop", "thinking");
+    useChatStore.getState().replaceContent("job-stop", "Hello, world");
+
+    const generation = useChatStore.getState().generation;
+    expect(generation.phase).toBe("stopping");
+    expect(generation.partialContent).toBe("Hello, world");
+    expect(generation.partialThoughts).toBe("thinking");
+    // The server refusing the cancel is the only way back to streaming.
+    useChatStore.getState().revertStopping("job-stop");
+    expect(useChatStore.getState().generation.phase).toBe("streaming");
   });
 });

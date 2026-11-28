@@ -766,6 +766,18 @@ class ExecutionRepository:
                 raise exc
             return job, False
 
+    def find_job_for_request(self, *, owner: str, request_id: str) -> ExecutionJob | None:
+        """The job already admitted for this owner's request id, if any."""
+
+        with self.connect() as connection:
+            existing = connection.execute(
+                "SELECT job_id FROM execution_jobs WHERE owner = ? AND request_id = ?",
+                (owner, request_id),
+            ).fetchone()
+        if existing is None:
+            return None
+        return self.get_job(str(existing["job_id"]), owner=owner)
+
     def get_job(self, job_id: str, *, owner: str | None = None) -> ExecutionJob | None:
         with self.connect() as connection:
             row = self._read_job(connection, job_id, self._now())
@@ -874,6 +886,67 @@ class ExecutionRepository:
         rows = self._list_job_rows(
             owner=owner, include_terminal=include_terminal, limit=limit, detail=False
         )
+        return [self._job_from_row(row) for row in rows]
+
+    def nonterminal_jobs(self, *, owner: str) -> list[ExecutionJob]:
+        """Every unfinished job of one owner, oldest first.
+
+        For startup recovery, which must see all of them: list_jobs is a
+        task-tray listing, capped at 200 and ordered for display.
+        """
+        if not owner:
+            raise ValueError("owner must be non-empty")
+        now = self._now()
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT j.*,
+                       COALESCE(
+                           CASE
+                               WHEN a.state = 'pending' AND a.expires_at <= ? THEN 'expired'
+                               ELSE a.state
+                           END,
+                           'not_required'
+                       ) AS approval_state
+                FROM execution_jobs j
+                LEFT JOIN execution_approvals a ON a.job_id = j.job_id
+                WHERE j.owner = ? AND j.status NOT IN ('succeeded', 'failed', 'cancelled')
+                ORDER BY j.created_at, j.job_id
+                """,
+                (now, owner),
+            ).fetchall()
+        return [self._job_from_row(row) for row in rows]
+
+    def finished_code_runs(
+        self, *, owner: str, thread_id: str, profile: str, limit: int
+    ) -> list[ExecutionJob]:
+        """The newest approved, finished runs of one profile in one chat.
+
+        Selected in the query, then limited. The task-tray listing is
+        installation-wide and puts pending approvals first, so a chat's
+        finished runs fell outside its first page once enough unrelated jobs
+        existed.
+        """
+        if not owner or not thread_id:
+            raise ValueError("owner and thread_id must be non-empty")
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        with self.connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT j.*, a.state AS approval_state
+                FROM execution_jobs j
+                JOIN execution_approvals a ON a.job_id = j.job_id
+                WHERE j.owner = ?
+                  AND j.profile = ?
+                  AND j.status IN ('succeeded', 'failed', 'cancelled')
+                  AND a.state = 'approved'
+                  AND json_extract(j.payload_json, '$.thread_id') = ?
+                ORDER BY j.updated_at DESC, j.job_id DESC
+                LIMIT ?
+                """,
+                (owner, profile, thread_id, limit),
+            ).fetchall()
         return [self._job_from_row(row) for row in rows]
 
     def list_job_listings(
@@ -1190,6 +1263,10 @@ class ExecutionRepository:
                 raise ApprovalPolicyError("fake.v1 does not require approval.")
             if job["status"] in TerminalExecutionStatus:
                 raise ApprovalTransitionError("Terminal jobs cannot request approval.")
+            if job["status"] == "cancelling":
+                # Stop was pressed before the prompt existed; asking the user
+                # to approve work they already cancelled is never right.
+                raise ApprovalTransitionError("Cancelled jobs cannot request approval.")
             existing = connection.execute(
                 "SELECT state FROM execution_approvals WHERE job_id = ?",
                 (job_id,),
@@ -1652,7 +1729,16 @@ class ExecutionRepository:
             ).fetchone()
         return None if row is None else str(row["lease_owner"])
 
-    def recover_expired_leases(self) -> list[str]:
+    def recover_expired_leases(self, *, include_live: bool = False) -> list[str]:
+        """Reclaim job leases whose holder is gone and return those jobs.
+
+        By default only expired leases are taken. ``include_live`` takes every
+        job lease whatever its expiry. Only a coordinator that has just
+        claimed exclusive supervisor ownership at startup, before it has
+        launched anything, may pass it: the launcher's instance lock means the
+        previous holder was a process that has exited, so its leases are dead
+        even when their timestamps say otherwise.
+        """
         now = datetime.now(timezone.utc)
         now_text = now.isoformat()
         recovered: list[str] = []
@@ -1662,9 +1748,9 @@ class ExecutionRepository:
                 SELECT j.job_id, j.status FROM execution_jobs j
                 JOIN execution_leases l ON l.job_id = j.job_id
                 WHERE j.status IN ('queued', 'running', 'cancelling')
-                  AND l.lease_expires_at <= ?
+                  AND (? OR l.lease_expires_at <= ?)
                 """,
-                (now_text,),
+                (1 if include_live else 0, now_text),
             ).fetchall()
             for row in rows:
                 job_id = str(row["job_id"])
@@ -2071,22 +2157,40 @@ class ExecutionRepository:
                 ).fetchall()
             for artifact_row in artifact_rows:
                 artifact_id = str(artifact_row["artifact_id"])
+                stored_path = str(artifact_row["path"])
                 quarantine = self.quarantine_root / f"{artifact_id}-{uuid4().hex}.artifact"
                 try:
-                    path = self._validated_cleanup_path(self._stored_path(artifact_row["path"]))
+                    path = self._validated_cleanup_path(self._stored_path(stored_path))
                     self._validated_quarantine_path(quarantine)
-                    self._record_artifact_cleanup(artifact_id, path, quarantine)
                 except ArtifactCleanupRejected as exc:
                     self._discard_artifact_rows(artifact_id, exc)
                     skipped += 1
                     continue
                 except ArtifactCleanupBlocked as exc:
-                    _LOGGER.debug("Skipped an expired artifact (%s).", type(exc).__name__)
+                    # Record it anyway, untouched. Without a tombstone it stays
+                    # at the head of this query and every pass selects it again,
+                    # so it starves every artifact behind it (#619). A tombstone
+                    # re-validates both paths before touching any file, and one
+                    # that is still blocked rotates to the back of the queue.
+                    _LOGGER.debug("Deferred an expired artifact (%s).", type(exc).__name__)
+                    try:
+                        self._record_artifact_cleanup(
+                            artifact_id, stored_path, self._stored_text(quarantine)
+                        )
+                    except ExecutionRepositoryError:
+                        pass  # Selected again next pass.
                     skipped += 1
                     continue
-                reclaimed, deferred = self._finish_artifact_cleanup(
-                    artifact_id, str(path), str(quarantine), "pending"
+                # Another pass may have recorded this artifact first, with its
+                # own quarantine path, and already moved the file there (#620).
+                # Carry on from the tombstone that was persisted, never from
+                # this pass's own unrecorded guess.
+                recorded = self._record_artifact_cleanup(
+                    artifact_id, self._stored_text(path), self._stored_text(quarantine)
                 )
+                if recorded is None:
+                    continue  # Already finished and removed by the other pass.
+                reclaimed, deferred = self._finish_artifact_cleanup(artifact_id, *recorded)
                 removed_artifacts += reclaimed
                 skipped += deferred
 
@@ -2206,9 +2310,17 @@ class ExecutionRepository:
         return path
 
     def _record_artifact_cleanup(
-        self, artifact_id: str, path: Path, quarantine: Path
-    ) -> None:
+        self, artifact_id: str, path_text: str, quarantine_text: str
+    ) -> tuple[str, str, str] | None:
+        """Record a cleanup tombstone unless one exists; return the persisted one.
+
+        Returns ``(path, quarantine_path, state)`` as stored -- which is another
+        pass's row when that pass recorded this artifact first -- or None when
+        that pass has since finished and removed it.
+        """
+
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
                 INSERT INTO execution_artifact_cleanup
@@ -2216,8 +2328,18 @@ class ExecutionRepository:
                 VALUES (?, ?, ?, 'pending', ?)
                 ON CONFLICT(artifact_id) DO NOTHING
                 """,
-                (artifact_id, self._stored_text(path), self._stored_text(quarantine), self._now()),
+                (artifact_id, path_text, quarantine_text, self._now()),
             )
+            row = connection.execute(
+                """
+                SELECT path, quarantine_path, state
+                FROM execution_artifact_cleanup WHERE artifact_id = ?
+                """,
+                (artifact_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return str(row["path"]), str(row["quarantine_path"]), str(row["state"])
 
     def _resume_artifact_cleanup(self, *, limit: int) -> tuple[int, int]:
         """Finish up to ``limit`` recorded tombstones; return (reclaimed, skipped)."""

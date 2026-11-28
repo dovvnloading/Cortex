@@ -34,6 +34,8 @@ from __future__ import annotations
 from collections.abc import Callable
 import re
 
+from cortex_backend.services.reply_blocks import JSON_ENVELOPE_TAGS, JsonCloserScanner
+
 
 # Every block the cleaner strips, as (opening, closing) literals, compared
 # case-insensitively.
@@ -72,9 +74,8 @@ def _longest_partial_opening(text: str, envelopes: tuple[tuple[str, str], ...]) 
     generic, a snippet of markup) flows through as soon as it can no longer
     become one.
     """
-    # Match against the original characters, just as the complete-reply
-    # parser does. Unicode lowercasing can expand a character (for example,
-    # U+0130), and its matching rules differ from re.IGNORECASE.
+    # Unicode lowercasing can expand characters and change offsets.
+    # Match the original text with the cleaner's case-insensitive semantics.
     tail = text[-(_MAX_OPENING - 1):]
     for start, char in enumerate(tail):
         if char != "<":
@@ -100,6 +101,9 @@ class EnvelopeStreamFilter:
         self._emit = emit
         self._pending = ""
         self._closing: str | None = None
+        # Set while inside a JSON envelope: its closer counts only outside a
+        # JSON string, as in the cleaner (#612).
+        self._json_scanner: JsonCloserScanner | None = None
         # Whether any real answer text has been shown or consumed yet. Until
         # then a ``<think>`` block is still the reply's leading reasoning.
         self._answer_started = False
@@ -119,10 +123,22 @@ class EnvelopeStreamFilter:
         mid-envelope, and the half-written block belongs in neither the live
         stream nor the finished answer.
         """
+        while self._closing is not None and self._json_scanner is not None:
+            # No closer outside a JSON string ever came. The cleaner then ends
+            # the block at the first literal closer, if there is one; so does
+            # this, and what follows it is answer text again.
+            literal = re.search(re.escape(self._closing), self._pending, re.IGNORECASE)
+            if literal is None:
+                break
+            self._pending = self._pending[literal.end():]
+            self._closing = None
+            self._json_scanner = None
+            self._drain()
         if self._closing is None and self._pending:
             self._show(self._pending)
         self._pending = ""
         self._closing = None
+        self._json_scanner = None
 
     def _show(self, text: str) -> None:
         self._emit(text)
@@ -132,12 +148,17 @@ class EnvelopeStreamFilter:
     def _drain(self) -> None:
         while True:
             if self._closing is not None:
-                end = re.search(re.escape(self._closing), self._pending, re.IGNORECASE)
-                if end is None:
+                if self._json_scanner is not None:
+                    end = self._json_scanner.find(self._pending)
+                else:
+                    match = re.search(re.escape(self._closing), self._pending, re.IGNORECASE)
+                    end = -1 if match is None else match.start()
+                if end == -1:
                     # Still inside a block: hold everything.
                     return
-                self._pending = self._pending[end.end():]
+                self._pending = self._pending[end + len(self._closing):]
                 self._closing = None
+                self._json_scanner = None
                 continue
 
             opening_at, opening, closing = self._next_opening()
@@ -146,6 +167,8 @@ class EnvelopeStreamFilter:
                     self._show(self._pending[:opening_at])
                 self._pending = self._pending[opening_at + len(opening):]
                 self._closing = closing
+                tag = opening.strip("<>").lower()
+                self._json_scanner = JsonCloserScanner(closing) if tag in JSON_ENVELOPE_TAGS else None
                 self._answer_started = True
                 continue
 

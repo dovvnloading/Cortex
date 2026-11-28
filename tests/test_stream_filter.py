@@ -100,13 +100,18 @@ def test_nothing_is_emitted_for_an_envelope_only_reply() -> None:
 # IGNORECASE is deliberate there -- so the case variants below are real inputs.
 _CLEANED_REPLIES = [
     "Hello world, nothing to strip here.",
-    # Unicode case matching must agree with the complete-reply parser without
-    # shifting the offsets used to slice the original text.
+    # Unicode case matching must agree with the complete-reply parser.
     "İstanbul.<memo>example</memo> Done.",
     "Before.<memo>İİ</memo> After.",
     "Before.<code_executİon_request>{}</code_execution_request> After.",
     "<think>İİ</think>Answer.",
     "<thınK>example</thİnk>Answer.",
+    "İstanbul.<code_execution_request>{\"source\":\"İ and "
+    "</code_execution_request>\"}</code_executıon_requeſt> İzmir.",
+    "İstanbul.<memory_command>{\"add\":[\"İ unbalanced]}</memory_command> İzmir.",
+    "Before.<code_execution_request>{\"source\":\"İ unbalanced}</code_executıon_requeſt> After.",
+    "Before.<code_execution_request>{\"source\":\"She said "
+    "\\\"</code_executıon_requeſt>\\\" İ\"}</code_execution_request> After.",
     'Saved.<memory_command>{"add":["x"],"clear":false}</memory_command> Done.',
     'Saved.<MEMORY_COMMAND>{"add":["x"],"clear":false}</MEMORY_COMMAND> Done.',
     'Saved.<Memory_Command>{"add":["x"],"clear":false}</Memory_Command> Done.',
@@ -133,6 +138,12 @@ _CLEANED_REPLIES = [
     'Working. <MEMORY_COMMAND>{"add":["a < b"',
     "if a < b and c > d then",
     "List<int> values",
+    # A closing tag inside a JSON string is payload, not the end (#612).
+    'Noted.\n<memory_command>{"add":["User\'s project documents the literal </memory_command> delimiter."],"clear":false}</memory_command>',
+    'Saved.<memory_command>{"add":["She wrote \\"</memory_command>\\" twice"],"clear":false}</memory_command> Done.',
+    'Run:<code_execution_request>{"language":"python","source":"print(\'</code_execution_request>\')"}</code_execution_request> ok',
+    # Not valid JSON (an unbalanced quote): the first literal closer ends it.
+    'Saved.<memory_command>{"add":["unbalanced]}</memory_command> Still here.',
 ]
 
 

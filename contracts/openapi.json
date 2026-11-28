@@ -181,6 +181,11 @@
             "title": "Budgets",
             "type": "object"
           },
+          "copy_available": {
+            "default": false,
+            "title": "Copy Available",
+            "type": "boolean"
+          },
           "created": {
             "title": "Created",
             "type": "string"
@@ -200,6 +205,11 @@
           "project_root": {
             "title": "Project Root",
             "type": "string"
+          },
+          "resume_required": {
+            "default": false,
+            "title": "Resume Required",
+            "type": "boolean"
           },
           "status": {
             "title": "Status",
@@ -5402,11 +5412,32 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": {
-                "schema": {}
+              "*/*": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/jpeg": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/png": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
+              },
+              "image/webp": {
+                "schema": {
+                  "format": "binary",
+                  "type": "string"
+                }
               }
             },
-            "description": "Successful Response"
+            "description": "The artifact's bytes, sent with its stored media type as an attachment."
           },
           "422": {
             "content": {

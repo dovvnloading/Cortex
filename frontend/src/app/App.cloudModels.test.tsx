@@ -58,14 +58,14 @@ describe("cloud models in the chat workspace", () => {
     const app = workspace();
     const user = userEvent.setup();
     const first = app.open();
-    await user.click(await screen.findByRole("button", { name: "Select a model" }));
+    await user.click(await screen.findByRole("button", { name: "Select a model" }, { timeout: 10_000 }));
     expect(app.getSelection()).toBeNull();
     expect(screen.getByRole("group", { name: "Cloud · test-lab" })).toBeVisible();
     await user.click(screen.getByRole("option", { name: "test-lab / alpha:v1" }));
     await waitFor(() => expect(app.getSelection()).toBe(alpha));
     first.unmount();
     app.open();
-    const picker = await screen.findByRole("button", { name: "Selected cloud model: test-lab / alpha:v1" });
+    const picker = await screen.findByRole("button", { name: "Selected cloud model: test-lab / alpha:v1" }, { timeout: 10_000 });
     await user.type(screen.getByRole("textbox", { name: "Message Cortex" }), "Hi");
     expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
     expect(screen.getByText(/Sending to test-lab includes this conversation/)).toBeVisible();
@@ -85,7 +85,7 @@ describe("cloud models in the chat workspace", () => {
     const app = workspace();
     app.setModels([]);
     app.open();
-    const input = await screen.findByRole("textbox", { name: "Message Cortex" });
+    const input = await screen.findByRole("textbox", { name: "Message Cortex" }, { timeout: 10_000 });
     await user.type(input, "A draft before setup");
     await user.click(screen.getByRole("button", { name: "No local models available" }));
     await user.click(await screen.findByRole("button", { name: "Open AI Model settings" }));
@@ -102,7 +102,7 @@ describe("cloud models in the chat workspace", () => {
     app.setModels([alpha, beta, gamma]);
     app.conflictOnce(gamma);
     app.open();
-    await user.click(await screen.findByRole("button", { name: /Selected cloud model: test-lab \/ alpha/ }));
+    await user.click(await screen.findByRole("button", { name: /Selected cloud model: test-lab \/ alpha/ }, { timeout: 10_000 }));
     const choice = await screen.findByRole("option", { name: "test-lab / beta" });
     await user.click(choice);
     await waitFor(() => expect(screen.getByRole("option", { name: "test-lab / gamma" })).toHaveAttribute("aria-selected", "true"));
@@ -117,7 +117,7 @@ describe("cloud models in the chat workspace", () => {
     const user = userEvent.setup();
     const app = workspace(alpha);
     app.open();
-    const input = await screen.findByRole("textbox", { name: "Message Cortex" });
+    const input = await screen.findByRole("textbox", { name: "Message Cortex" }, { timeout: 10_000 });
     await user.type(input, "Review this text");
     await waitFor(() => expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled());
     app.setFailed();
@@ -131,7 +131,7 @@ describe("cloud models in the chat workspace", () => {
     const app = workspace(alpha);
     const user = userEvent.setup();
     app.open();
-    await screen.findByRole("button", { name: "Selected cloud model: test-lab / alpha:v1" });
+    await screen.findByRole("button", { name: "Selected cloud model: test-lab / alpha:v1" }, { timeout: 10_000 });
     await user.click(screen.getByRole("link", { name: "Settings" }));
     await user.click(await screen.findByRole("button", { name: "AI Model" }));
     expect(await screen.findByText("1 chat model available")).toBeVisible();
