@@ -103,22 +103,29 @@ test("does not let a late initial group response erase a group created while loa
   let releaseInitialGroups!: () => void;
   const initialGroups = new Promise<void>((resolve) => { releaseInitialGroups = resolve; });
 
+  // Like the real server, each list is the state when its request arrived:
+  // the held initial request answers with the stale empty list, and a list
+  // asked for after the create includes the new group.
+  const created: Array<Record<string, unknown>> = [];
   await stubWorkspace(page, []);
   await page.unroute("**/api/v1/chat-groups");
   await page.route("**/api/v1/chat-groups", async (route) => {
     if (route.request().method() === "GET") {
+      const snapshot = [...created];
       await initialGroups;
-      await route.fulfill({ json: [] });
+      await route.fulfill({ json: snapshot });
       return;
     }
     const body = route.request().postDataJSON() as { name: string };
-    await route.fulfill({ status: 201, json: {
+    const group = {
       id: "group-created",
       name: body.name,
       collapsed: false,
       created_at: "2026-01-01T00:00:00Z",
       updated_at: "2026-01-01T00:00:00Z",
-    } });
+    };
+    created.push(group);
+    await route.fulfill({ status: 201, json: group });
   });
 
   await page.goto("/#bootstrap=launcher-token");

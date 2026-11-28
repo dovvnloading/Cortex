@@ -7,18 +7,18 @@ silently re-approving an operation. No tool can write to the real checkout.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import logging
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import Any, Literal, Protocol, cast
 from uuid import uuid4
 
 from cortex_backend.agent.context_instructions import load_project_instructions
 from cortex_backend.agent.context_repo_map import build_repo_map
-from cortex_backend.agent.loop import AgentLoop, LoopBudgets, LoopResult
+from cortex_backend.agent.loop import MAX_FINAL_OUTPUT_CHARS, AgentLoop, LoopBudgets, LoopResult
 from cortex_backend.agent.model_profiles import (
     DEFAULT_PROBE_CONTEXT_SIZE,
     ModelProfile,
@@ -38,10 +38,12 @@ from cortex_backend.agent.tool_registry import (
 from cortex_backend.agent.tools.checks import register_check_tools
 from cortex_backend.agent.tools.files import register_file_tools
 from cortex_backend.agent.tools.git import register_git_tools
-from cortex_backend.agent.tools.plan import plan_guard, register_plan_tool
+from cortex_backend.agent.tools.plan import plan_guard, register_plan_tool, stored_plan_items
 from cortex_backend.agent.tools.shell import ShellTools, register_shell_tools
 from cortex_backend.agent.tools.web import WebFetchError, fetch_url
-from cortex_backend.agent.workcopy import WorkCopy, WorkCopyChange, WorkCopyError, restore
+from cortex_backend.agent.workcopy import (
+    WorkCopy, WorkCopyChange, WorkCopyError, restore, sweep_abandoned_copies,
+)
 from cortex_backend.core.paths import AppPathError, AppPaths
 from cortex_backend.services.workspace_checkpoint import (
     WorkspaceCheckpointError, WorkspaceCheckpointStore,
@@ -53,6 +55,10 @@ logger = logging.getLogger(__name__)
 
 EventKind = Literal["step", "output", "approval", "status"]
 _TERMINAL = frozenset({"completed", "failed", "cancelled", "interrupted"})
+
+
+# Every Agent run's recovery checkpoint id starts with this.
+AGENT_CHECKPOINT_PREFIX = "agent-workcopy-"
 
 
 class AgentWorkflowError(RuntimeError):
@@ -97,6 +103,8 @@ class _LiveRun:
     needs_probe: bool = False
     model_check: dict[str, object] | None = None
     cancel_requested: bool = False
+    # Set by Stop; interrupts a model-check request in flight (#606).
+    probe_cancel: Event = field(default_factory=Event)
 
 
 _WEB_FETCH = ToolSpec(
@@ -175,6 +183,24 @@ def _profile_settings(
     return protocol_path, narrowed, {"num_ctx": model_ctx}
 
 
+def _step_data(step: AgentStep) -> dict[str, object]:
+    """What a step event carries, live and on replay alike.
+
+    A plan step also carries the plan itself: its items and their statuses.
+    Only "Plan updated (2 items)" reached the client before, so the plan the
+    model kept for the user could not be shown (#584).
+    """
+    data: dict[str, object] = {
+        "seq": step.seq, "kind": step.kind,
+        "summary": step.summary, "tool": step.tool,
+    }
+    if step.kind == "plan":
+        items = stored_plan_items(step.result)
+        if items is not None:
+            data["plan"] = items
+    return data
+
+
 class AgentRuns:
     """Process-owned coordinator; at most one active or approval-parked run.
 
@@ -226,7 +252,25 @@ class AgentRuns:
                 except Exception as exc:
                     raise AgentWorkflowError("agent_unavailable") from exc
                 self._store = store
+                self._sweep_abandoned_copies(store)
             return store
+
+    def _sweep_abandoned_copies(self, store: AgentRunStore) -> None:
+        """Remove work copies no run object of this process can reach (#607).
+
+        Runs once, when the ledger opens: before that no run of this process
+        exists, so every copy on disk was left by an earlier one. Best effort:
+        a copy that cannot be removed now is tried again next start.
+        """
+        try:
+            removed = sweep_abandoned_copies(
+                self._data_dir, store.project_roots(), keep=tuple(self._live),
+            )
+        except Exception as exc:
+            logger.warning("Agent work-copy cleanup failed (%s).", type(exc).__name__)
+            return
+        if removed:
+            logger.info("Removed %d Agent work copies left by an earlier run of Cortex.", removed)
 
     def _owned(self, run_id: str, owner: str) -> AgentRun:
         try:
@@ -300,10 +344,7 @@ class AgentRuns:
         for step in steps:
             if step.seq <= managed.last_step_seq:
                 continue
-            self._emit(managed, "step", {
-                "seq": step.seq, "kind": step.kind,
-                "summary": step.summary, "tool": step.tool,
-            })
+            self._emit(managed, "step", _step_data(step))
             managed.last_step_seq = step.seq
 
     def _shell_output(self, run_id: str, text: str, tool_call_id: str) -> None:
@@ -387,7 +428,10 @@ class AgentRuns:
                 register_plan_tool(registry, store, run_id, owner=owner)
                 _register_web_fetch(registry)
                 if mode != "plan_only":
-                    register_git_tools(registry, prepared.path, run_id, require_approval=True)
+                    register_git_tools(
+                        registry, prepared.path, run_id, require_approval=True,
+                        shadow_baseline=prepared.has_git_baseline,
+                    )
                     shell = register_shell_tools(
                         registry, prepared.path, run_id, mode=mode,
                         on_output=lambda text, tool_call_id: self._shell_output(run_id, text, tool_call_id),
@@ -451,6 +495,7 @@ class AgentRuns:
             profile = probe_model(
                 self._client, managed.model, {"num_ctx": DEFAULT_PROBE_CONTEXT_SIZE},
                 should_stop=lambda: managed.cancel_requested,
+                cancellation_event=managed.probe_cancel,
             )
         except ProbeStopped:
             return
@@ -503,7 +548,9 @@ class AgentRuns:
                 try:
                     self._publish_steps(managed)
                     if result is not None and result.answer is not None:
-                        self._emit(managed, "output", {"text": result.answer[:16000], "source": "agent"})
+                        self._emit(managed, "output", {
+                            "text": result.answer[:MAX_FINAL_OUTPUT_CHARS], "source": "agent",
+                        })
                     if result is not None and result.approval_request is not None:
                         # The pending call stays in memory and never appears in
                         # the ledger. The owner sees the concrete proposed edit.
@@ -579,13 +626,15 @@ class AgentRuns:
                 # approvals. The durable step metadata is still replayable.
                 steps = self._ledger().list_steps(run_id, owner=owner)
                 historical = [
-                    AgentEvent(i, "step", run_id, {
-                        "seq": step.seq, "kind": step.kind,
-                        "summary": step.summary, "tool": step.tool,
-                    }) for i, step in enumerate(steps, start=1)
+                    AgentEvent(i, "step", run_id, _step_data(step))
+                    for i, step in enumerate(steps, start=1)
                 ]
+                # History is numbered afresh, so a client resuming a live
+                # stream can hold a cursor past all of it, and lost the final
+                # status that way (#592). The status is always sent past the
+                # cursor: it is idempotent, and it is what ends the stream.
                 historical.append(AgentEvent(
-                    len(historical) + 1, "status", run_id,
+                    max(len(historical) + 1, after_id + 1), "status", run_id,
                     {"status": run.status, "stop_reason": run.stop_reason},
                 ))
                 return [event for event in historical if event.id > after_id], True
@@ -645,6 +694,7 @@ class AgentRuns:
                         managed.shell.close()
                 return current
             managed.cancel_requested = True
+            managed.probe_cancel.set()
             managed.loop.cancel(run_id)
             current = self._owned(run_id, owner)
             if current.status in _TERMINAL and not managed.driving:
@@ -665,6 +715,68 @@ class AgentRuns:
             if self._owned(run_id, owner).status not in _TERMINAL or managed.driving:
                 raise AgentWorkflowError("busy")
             return managed.copy.accept(paths, confirmed=confirmed)
+
+    def _recovery_journal(self) -> WorkspaceCheckpointStore | None:
+        if self._checkpoint_store is not None:
+            return self._checkpoint_store
+        database = self._directory() / "workspace_checkpoints.sqlite"
+        return WorkspaceCheckpointStore(database) if database.is_file() else None
+
+    def adopt_orphaned_checkpoints(self, *, owner: str, live_owners: Collection[str]) -> int:
+        """Hand checkpoints of sessions that have ended to the installation owner (#575).
+
+        A run's checkpoint belongs to the bearer session that accepted it, and
+        only that session's Undo could use it. Once the session ended nothing
+        could restore or discard it, yet it kept counting against the shared
+        journal's limits until accepts failed with ``checkpoint_limit``. The
+        Saved recovery checkpoints panel now picks these up, so the user can
+        restore or discard each with its own confirmation. Runs themselves
+        stay session-scoped: only the checkpoint's metadata is listed. Best
+        effort; nothing is adopted when the journal cannot be read.
+        """
+        try:
+            store = self._recovery_journal()
+            if store is None:
+                return 0
+            return store.adopt(id_prefix=AGENT_CHECKPOINT_PREFIX, owner=owner, keep_owners=live_owners)
+        except (AgentWorkflowError, WorkspaceCheckpointError) as exc:
+            logger.warning("Agent checkpoint adoption failed (%s).", type(exc).__name__)
+            return 0
+
+    def restore_adopted_checkpoint(
+        self, checkpoint_id: str, *, owner: str, confirmed: bool,
+    ) -> dict[str, object]:
+        """Restore an adopted Agent checkpoint with the Agent's own undo rules.
+
+        The panel's ordinary restore does not know an Agent record's markers
+        for created and deleted files, so this path verifies and restores it
+        exactly as the run's Undo would.
+        """
+        if confirmed is not True:
+            raise WorkspaceCheckpointError("consent_required")
+        run_id = checkpoint_id.removeprefix(AGENT_CHECKPOINT_PREFIX)
+        if run_id == checkpoint_id:
+            raise WorkspaceCheckpointError("checkpoint_missing")
+        try:
+            store = self._recovery_journal()
+        except AgentWorkflowError as exc:
+            raise WorkspaceCheckpointError("storage_unavailable") from exc
+        if store is None:
+            raise WorkspaceCheckpointError("checkpoint_missing")
+        with self._lock:
+            managed = self._live.get(run_id)
+            if managed is not None and managed.driving:
+                raise WorkspaceCheckpointError("busy")
+            record = store.get(owner=owner, checkpoint_id=checkpoint_id)
+            try:
+                paths = restore(
+                    record.root, run_id, confirmed=True, data_dir=self._directory(), owner=owner,
+                )
+            except WorkCopyError as exc:
+                raise WorkspaceCheckpointError(exc.code) from exc
+            except (AgentWorkflowError, OSError) as exc:
+                raise WorkspaceCheckpointError("restore_failed") from exc
+        return {"status": "restored", "paths": list(paths), "checkpoint_id": checkpoint_id}
 
     def undo(self, run_id: str, *, owner: str, confirmed: bool) -> tuple[str, ...]:
         """Restore only journaled originals after explicit, owner-scoped consent.
