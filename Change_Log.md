@@ -39,6 +39,9 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
 
 ### Fixed
 
+- Preserve Unicode answer text while streaming: envelope recognition matches
+  original text with case-insensitive patterns, including JSON closing tags,
+  avoiding stray tags or lost characters at chunk boundaries (#573).
 - The release-signing script no longer deletes an existing `-WorkDirectory`:
   it accepts only a new or empty directory and by default uses a fresh one per
   run. It refuses a release that is not a draft before downloading anything,

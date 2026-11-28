@@ -32,6 +32,7 @@ early; the authoritative cleaning stays on the complete reply.
 from __future__ import annotations
 
 from collections.abc import Callable
+import re
 
 from cortex_backend.services.reply_blocks import JSON_ENVELOPE_TAGS, JsonCloserScanner
 
@@ -73,11 +74,19 @@ def _longest_partial_opening(text: str, envelopes: tuple[tuple[str, str], ...]) 
     generic, a snippet of markup) flows through as soon as it can no longer
     become one.
     """
-    folded = text.lower()
-    for start in range(max(0, len(folded) - _MAX_OPENING + 1), len(folded)):
-        candidate = folded[start:]
-        if any(opening.lower().startswith(candidate) for opening, _ in envelopes):
-            return len(folded) - start
+    # Unicode lowercasing can expand characters and change offsets.
+    # Match the original text with the cleaner's case-insensitive semantics.
+    tail = text[-(_MAX_OPENING - 1):]
+    for start, char in enumerate(tail):
+        if char != "<":
+            continue
+        candidate = tail[start:]
+        if any(
+            len(candidate) < len(opening)
+            and re.fullmatch(re.escape(opening[:len(candidate)]), candidate, re.IGNORECASE)
+            for opening, _ in envelopes
+        ):
+            return len(candidate)
     return 0
 
 
@@ -118,10 +127,10 @@ class EnvelopeStreamFilter:
             # No closer outside a JSON string ever came. The cleaner then ends
             # the block at the first literal closer, if there is one; so does
             # this, and what follows it is answer text again.
-            literal = self._pending.lower().find(self._closing.lower())
-            if literal == -1:
+            literal = re.search(re.escape(self._closing), self._pending, re.IGNORECASE)
+            if literal is None:
                 break
-            self._pending = self._pending[literal + len(self._closing):]
+            self._pending = self._pending[literal.end():]
             self._closing = None
             self._json_scanner = None
             self._drain()
@@ -142,7 +151,8 @@ class EnvelopeStreamFilter:
                 if self._json_scanner is not None:
                     end = self._json_scanner.find(self._pending)
                 else:
-                    end = self._pending.lower().find(self._closing.lower())
+                    match = re.search(re.escape(self._closing), self._pending, re.IGNORECASE)
+                    end = -1 if match is None else match.start()
                 if end == -1:
                     # Still inside a block: hold everything.
                     return
@@ -184,19 +194,22 @@ class EnvelopeStreamFilter:
 
     def _next_opening(self) -> tuple[int, str | None, str | None]:
         """Find the earliest opening in the pending buffer, if any."""
-        folded = self._pending.lower()
         best_at = -1
         best: tuple[str, str] | None = None
         for opening, closing in _ENVELOPES:
-            at = folded.find(opening.lower())
-            if at != -1 and (best_at == -1 or at < best_at):
-                best_at, best = at, (opening, closing)
+            match = re.search(re.escape(opening), self._pending, re.IGNORECASE)
+            if match is not None and (best_at == -1 or match.start() < best_at):
+                best_at, best = match.start(), (opening, closing)
         if not self._answer_started:
             for opening, closing in _LEADING_ENVELOPES:
-                at = folded.find(opening.lower())
+                match = re.search(re.escape(opening), self._pending, re.IGNORECASE)
                 # Leading means nothing but whitespace before it.
-                if at != -1 and not folded[:at].strip() and (best_at == -1 or at < best_at):
-                    best_at, best = at, (opening, closing)
+                if (
+                    match is not None
+                    and not self._pending[:match.start()].strip()
+                    and (best_at == -1 or match.start() < best_at)
+                ):
+                    best_at, best = match.start(), (opening, closing)
         if best is None:
             return -1, None, None
         return best_at, best[0], best[1]

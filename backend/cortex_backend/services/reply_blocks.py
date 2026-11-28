@@ -225,7 +225,8 @@ class JsonCloserScanner:
     """
 
     def __init__(self, closing: str) -> None:
-        self._closing = closing.lower()
+        self._closing = re.compile(re.escape(closing), re.IGNORECASE)
+        self._size = len(closing)
         self._position = 0
         self._in_string = False
         self._escaped = False
@@ -237,7 +238,7 @@ class JsonCloserScanner:
         growing between calls.
         """
         closing = self._closing
-        size = len(closing)
+        size = self._size
         index = self._position
         while index < len(text):
             char = text[index]
@@ -253,7 +254,7 @@ class JsonCloserScanner:
             elif char == "<":
                 if len(text) - index < size:
                     break  # the rest of a possible closer has not arrived
-                if text[index:index + size].lower() == closing:
+                if closing.match(text, index) is not None:
                     self._position = index
                     return index
             index += 1
@@ -272,7 +273,9 @@ def json_envelope_end(text: str, start: int, closing: str) -> int:
     found = JsonCloserScanner(closing).find(text[start:])
     if found != -1:
         return start + found
-    return text.lower().find(closing.lower(), start)
+    # Search the original text: Unicode case conversion can change offsets.
+    literal = re.compile(re.escape(closing), re.IGNORECASE).search(text, start)
+    return -1 if literal is None else literal.start()
 
 
 def extract_tag_blocks(text: str, tag: str) -> tuple[list[TagBlock], str]:
