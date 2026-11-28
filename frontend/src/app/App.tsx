@@ -22,7 +22,6 @@ const AgentPage = lazyRoute<AgentPageProps>(() => import("../features/agent/Agen
 import type { MemoryLoadState } from "../features/settings/MemoryPanel";
 import { blockStrayFileDrops } from "../lib/attachments";
 import { discardComposerDraft, pruneComposerDrafts } from "../lib/composerDraft";
-import { prunePersistedGenerationOptions } from "../lib/persistedGenerationOptions";
 import { beginGroupCreate, clearGroupCreate } from "../lib/pendingGroupCreate";
 import { agentModelNames, cloudModelProvider, displayModelName, isGGUFModel, localModelNames } from "../lib/localModels";
 import { ModelJobCancelledError } from "../lib/modelJobs";
@@ -52,6 +51,7 @@ import { RouteBoundary } from "./ErrorBoundary";
 import { lazyRoute } from "./lazyRoute";
 import { useToast } from "./ToastProvider";
 import { llamacppPollInterval, resolveRuntimeAvailability } from "./runtimeAvailability";
+import { mergeExecutionTasks } from "../lib/executionTasks";
 
 type Props = { api?: CortexApi };
 
@@ -361,6 +361,10 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
   const mountedRef = useRef(false);
   const workspaceLoadGenerationRef = useRef(0);
   const groupLoadGenerationRef = useRef(0);
+  // Whether the workspace has its group list yet. A group change confirmed
+  // before it arrives invalidates that request, so the list is asked for
+  // again rather than left at only the groups changed since (#711).
+  const groupsLoadedRef = useRef(false);
   const chatMoveWritesRef = useRef(new Map<string, LatestWrite<string | null>>());
   const groupCollapseWritesRef = useRef(new Map<string, LatestWrite<boolean>>());
   const modelGenerationRef = useRef(0);
@@ -384,6 +388,7 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
   const loadWorkspace = useCallback(async () => {
     const loadGeneration = ++workspaceLoadGenerationRef.current;
     const groupGeneration = ++groupLoadGenerationRef.current;
+    groupsLoadedRef.current = false;
     const modelGeneration = ++modelGenerationRef.current;
     const isCurrentLoad = () => mountedRef.current && workspaceLoadGenerationRef.current === loadGeneration;
     const isCurrentGroupLoad = () => isCurrentLoad() && groupLoadGenerationRef.current === groupGeneration;
@@ -405,14 +410,16 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
       setChats(chatResponse);
       // `chatResponse` is the whole list, so any other saved draft belongs to a chat that is gone.
       pruneComposerDrafts(chatResponse.map((chat) => chat.id));
-      prunePersistedGenerationOptions(chatResponse.map((chat) => chat.id));
+      useChatStore.getState().pruneThreadOptions(chatResponse.map((chat) => chat.id));
       // Groups are organisation on top of the chats, so they load out of band
       // like the model inventory does: if the endpoint is unavailable the
       // library still opens with every chat present, just ungrouped. Blocking
       // the whole workspace on filing metadata would be the wrong trade.
       void api.chatGroups()
         .then((nextGroups) => {
-          if (isCurrentGroupLoad()) setGroups(nextGroups);
+          if (!isCurrentGroupLoad()) return;
+          groupsLoadedRef.current = true;
+          setGroups(nextGroups);
         })
         .catch(() => {
           if (isCurrentGroupLoad()) setGroups([]);
@@ -490,7 +497,9 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
       const signature = JSON.stringify(response.tasks);
       if (signature === executionTasksSignatureRef.current) return;
       executionTasksSignatureRef.current = signature;
-      setExecutionTasks(response.tasks);
+      // A decision confirmed after this request went out is newer than its
+      // answer for that task (#722).
+      setExecutionTasks((current) => mergeExecutionTasks(response.tasks, current));
     });
     executionTaskRefreshRef.current = refresh;
     void refresh.then(
@@ -699,6 +708,19 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
     return true;
   };
 
+  /** After a group change that invalidated a list still on its way, ask for the list again. */
+  const reloadGroupsIfNotLoaded = () => {
+    if (groupsLoadedRef.current || !mountedRef.current) return;
+    const generation = ++groupLoadGenerationRef.current;
+    void api.chatGroups()
+      .then((nextGroups) => {
+        if (!mountedRef.current || groupLoadGenerationRef.current !== generation) return;
+        groupsLoadedRef.current = true;
+        setGroups(nextGroups);
+      })
+      .catch(() => undefined);
+  };
+
   const createGroup = async (name: string): Promise<boolean> => {
     let requestId: string | null = null;
     try {
@@ -713,6 +735,7 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
         // the library, while a late snapshot must not erase the new row.
         ++groupLoadGenerationRef.current;
         upsertGroup(group);
+        reloadGroupsIfNotLoaded();
       }
       notify("Group created.", "success");
       return true;
@@ -741,6 +764,7 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
         // the stale collapsed field echoed back with the renamed group.
         const local = useChatStore.getState().groups.find((item) => item.id === groupId);
         upsertGroup(local ? { ...group, collapsed: local.collapsed } : group);
+        reloadGroupsIfNotLoaded();
       }
       return true;
     } catch (error) { notify(apiMessage(error, "Could not rename group."), "error"); return false; }
@@ -754,6 +778,7 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
       if (mountedRef.current) {
         ++groupLoadGenerationRef.current;
         removeGroup(groupId);
+        reloadGroupsIfNotLoaded();
       }
       notify("Group deleted. Its chats moved back to the main list.", "success");
       return true;
@@ -767,6 +792,7 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
     // Update immediately, but serialize persistence for this one group.
     // Quick collapse/expand/collapse sequences retain their most recent intent.
     upsertGroup({ ...previous, collapsed });
+    reloadGroupsIfNotLoaded();
     persistLatestWrite(
       groupCollapseWritesRef.current,
       groupId, previous.collapsed, collapsed,
@@ -894,7 +920,16 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
       applyMemories(response.memos);
       notify("Memory changes saved.", "success");
     } catch (error) {
-      notify(apiMessage(error, "Could not save memory changes."), "error");
+      if (error instanceof ApiError && error.status === 409) {
+        // Another view changed the list, so the precondition is stale and
+        // every retry would fail the same way (#702). Reload the saved list:
+        // the editor keeps the unsaved edits and merges them onto it, and the
+        // next save is checked against what the server now holds.
+        await loadMemories();
+        notify(`${apiMessage(error, "The saved memories changed.")} The saved list was reloaded; your edits are kept. Review them and save again.`, "error");
+      } else {
+        notify(apiMessage(error, "Could not save memory changes."), "error");
+      }
       throw error;
     }
     finally { setMemoryBusy(false); }
