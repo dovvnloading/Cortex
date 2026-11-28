@@ -25,9 +25,11 @@ function stringField(data: Record<string, unknown>, key: string): string | null 
   return typeof data[key] === "string" ? data[key] as string : null;
 }
 
-/** What a file-tool approval will change, as plain text for the details view. */
+/** What a tool approval will do, as plain text for the details view. */
 function fileChangeDetails(request: Record<string, unknown>, tool: string, path: string | null): string {
   const lines = ["Requested tool: " + tool];
+  const url = stringField(request, "url");
+  if (url) lines.push("Destination URL: " + url, "This request uses the internet.");
   if (path) lines.push("Project file: " + path);
   const source = stringField(request, "source");
   const destination = stringField(request, "destination");
@@ -57,19 +59,24 @@ function parseApproval(value: unknown): ApprovalRequest | null {
   const tool = stringField(request, "tool") ?? "a project action";
   const path = stringField(request, "path");
   const command = stringField(request, "command");
+  const url = stringField(request, "url");
+  // A web fetch is approved for one exact URL; without it there is nothing
+  // the user could review, so the request is not offered for approval.
+  if (tool === "web_fetch" && !url?.trim()) return null;
+  const summary = stringField(request, "plain_text")
+    ?? stringField(request, "summary")
+    ?? "The agent requests permission for " + tool + ".";
   return {
     command: command ?? fileChangeDetails(request, tool, path),
     cls: cls && APPROVAL_CLASSES.has(cls as ApprovalRequest["cls"])
       ? cls as ApprovalRequest["cls"] : "ask",
-    plain_text: stringField(request, "plain_text")
-      ?? stringField(request, "summary")
-      ?? "The agent requests permission for " + tool + ".",
+    plain_text: url ? summary + " URL: " + url : summary,
     // The shell tool reports its launcher as "level". Never assert that a
     // command is sandboxed, or that no process runs, unless that was supplied.
     sandbox_level: command !== null
       ? (request.level === "appcontainer" ? "appcontainer" : "unsandboxed")
       : (request.scope === "workcopy" ? "workcopy" : "unsandboxed"),
-    network: request.network === true,
+    network: request.network === true || url !== null,
   };
 }
 
@@ -111,6 +118,15 @@ function modelCheckState(events: readonly AgentSSEEvent[]): { checking: boolean;
   return { checking, check };
 }
 
+const RECONNECT_START_MS = 350;
+const RECONNECT_MAX_MS = 4000;
+// How often a run parked at an approval is checked for an expiry or a
+// decision made elsewhere: the server ends the stream while it waits.
+export const PARKED_POLL_MS = 5000;
+// Replays retried for a run already known to be parked or finished before
+// the follower gives up and says so.
+const MAX_FAILED_REPLAYS = 3;
+
 function retryDelay(signal: AbortSignal, ms: number): Promise<void> {
   return new Promise((resolve) => {
     if (signal.aborted) { resolve(); return; }
@@ -137,11 +153,20 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
   const [error, setError] = useState<string | null>(null);
   const [connection, setConnection] = useState<"idle" | "live" | "reconnecting">("idle");
   const [busy, setBusy] = useState<"starting" | "deciding" | "stopping" | "resuming" | "opening" | null>(null);
-  const [resumeRequired, setResumeRequired] = useState(false);
+  // Set when a recorded decision's Resume request failed; the server's
+  // resume_required covers a reopened run (#682).
+  const [resumeFailed, setResumeFailed] = useState(false);
   const [followVersion, setFollowVersion] = useState(0);
   const cursorRef = useRef(0);
   const statusRef = useRef<string | null>(null);
+  // The run shown now. A late callback for another run must not touch it (#683).
+  const currentRunRef = useRef<string | null>(null);
   const runId = run?.id ?? null;
+  // start, open and forget set it as they change the run; this keeps it in
+  // step with any other change, outside render.
+  useEffect(() => { currentRunRef.current = runId; }, [runId]);
+  const resumeRequired = Boolean(run && !TERMINAL.has(run.status)
+    && (resumeFailed || run.resume_required === true));
 
   useEffect(() => {
     if (!enabled || !runId) return;
@@ -165,30 +190,61 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
       }
     };
 
+    const unavailable = (cause: unknown): boolean => {
+      // Auth, consent and missing-run errors are not transient connections.
+      if (!(cause instanceof ApiError) || cause.status < 400 || cause.status >= 500) return false;
+      setError(describeApiError(cause, "This agent run is unavailable."));
+      setConnection("idle");
+      return true;
+    };
+    const paused = () => TERMINAL.has(statusRef.current ?? "") || statusRef.current === "waiting_approval";
+
     const follow = async () => {
-      let delay = 350;
-      // Even a fast-completed or already approval-parked run has replayable
-      // history. Fetch it once before deciding that following is finished.
-      let first = true;
-      while (!signal.aborted && (first || (!TERMINAL.has(statusRef.current ?? "")
-        && statusRef.current !== "waiting_approval"))) {
-        first = false;
-        try {
-          await api.events(runId, onEvent, {
-            signal,
-            ...(cursorRef.current > 0 ? { afterEventId: cursorRef.current } : {}),
-          });
-        } catch (cause) {
+      let delay = RECONNECT_START_MS;
+      let failedReplays = 0;
+      // A run parked at an approval: the stream has ended, so only a status
+      // check notices an expiry or a decision made elsewhere (#677).
+      let parked = false;
+      while (!signal.aborted) {
+        if (parked) {
+          await retryDelay(signal, PARKED_POLL_MS);
           if (signal.aborted) return;
-          // Auth, consent and missing-run errors are not transient connections.
-          if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500) {
-            setError(describeApiError(cause, "This agent run is unavailable."));
-            setConnection("idle");
-            return;
+        } else {
+          // Even a fast-completed or already approval-parked run has
+          // replayable history: always read it before deciding anything.
+          let replayed = false;
+          try {
+            await api.events(runId, onEvent, {
+              signal,
+              ...(cursorRef.current > 0 ? { afterEventId: cursorRef.current } : {}),
+            });
+            replayed = true;
+          } catch (cause) {
+            if (signal.aborted || unavailable(cause)) return;
+          }
+          if (signal.aborted) return;
+          if (replayed) {
+            failedReplays = 0;
+            if (TERMINAL.has(statusRef.current ?? "")) break;
+            if (statusRef.current === "waiting_approval") {
+              parked = true;
+              setConnection("idle");
+              continue;
+            }
+          } else if (paused()) {
+            // The run is known to be parked or finished, but what led there
+            // (an approval request, the final answer) was not received.
+            failedReplays += 1;
+            if (failedReplays > MAX_FAILED_REPLAYS) {
+              setError("Some updates for this run could not be loaded. Open it again from Run history.");
+              break;
+            }
+            setConnection("reconnecting");
+            await retryDelay(signal, delay);
+            delay = Math.min(delay * 2, RECONNECT_MAX_MS);
+            continue;
           }
         }
-        if (signal.aborted || TERMINAL.has(statusRef.current ?? "")
-          || statusRef.current === "waiting_approval") break;
         try {
           // A clean EOF could mean an idle proxy, a terminal run, or approval.
           // Refresh server status instead of assuming that EOF means success.
@@ -196,18 +252,23 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
           if (signal.aborted) return;
           statusRef.current = fresh.status;
           setRun(fresh);
-          if (TERMINAL.has(fresh.status) || fresh.status === "waiting_approval") break;
-        } catch (cause) {
-          if (signal.aborted) return;
-          if (cause instanceof ApiError && cause.status >= 400 && cause.status < 500) {
-            setError(describeApiError(cause, "This agent run is unavailable."));
-            setConnection("idle");
-            return;
+          if (parked) {
+            if (fresh.status === "waiting_approval") continue;
+            // Expired, decided elsewhere or stopped: replay what changed.
+            parked = false;
+            delay = RECONNECT_START_MS;
+            continue;
           }
+          // Parked or finished while the stream was down: replay the packets
+          // it missed before stopping (#676).
+          if (paused()) continue;
+        } catch (cause) {
+          if (signal.aborted || unavailable(cause)) return;
+          if (parked) continue;
         }
         setConnection("reconnecting");
         await retryDelay(signal, delay);
-        delay = Math.min(delay * 2, 4000);
+        delay = Math.min(delay * 2, RECONNECT_MAX_MS);
       }
       if (!signal.aborted) setConnection("idle");
     };
@@ -230,8 +291,9 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
       const created = await api.start(payload);
       cursorRef.current = 0;
       statusRef.current = created.status;
+      currentRunRef.current = created.id;
       setEvents([]);
-      setResumeRequired(false);
+      setResumeFailed(false);
       setRun(created);
       setFollowVersion((previous) => previous + 1);
       return true;
@@ -252,8 +314,9 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
       if (selected.id !== id) throw new Error("The requested run was not returned.");
       cursorRef.current = 0;
       statusRef.current = selected.status;
+      currentRunRef.current = selected.id;
       setEvents([]);
-      setResumeRequired(false);
+      setResumeFailed(false);
       setRun(selected);
       setFollowVersion((previous) => previous + 1);
     } catch (cause) {
@@ -263,13 +326,42 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
     }
   };
 
+  // Compare with the run shown now, not the one of the render that created
+  // this callback: an acknowledgement can arrive after another run opened.
   const forget = (id: string): void => {
-    if (run?.id !== id) return;
+    if (currentRunRef.current !== id) return;
     cursorRef.current = 0;
     statusRef.current = null;
+    currentRunRef.current = null;
     setEvents([]);
-    setResumeRequired(false);
+    setResumeFailed(false);
     setRun(null);
+  };
+
+  /** After a decision error, show what the server now holds and follow it again. */
+  const reconcile = async (id: string): Promise<void> => {
+    try {
+      const fresh = await api.get(id);
+      if (currentRunRef.current !== id || fresh.id !== id) return;
+      statusRef.current = fresh.status;
+      setRun(fresh);
+      setFollowVersion((previous) => previous + 1);
+    } catch {
+      // Keep the error already shown.
+    }
+  };
+
+  /** Re-read the shown run's state, e.g. after its work copy was discarded (#680). */
+  const refresh = async (id: string): Promise<void> => {
+    if (!enabled || currentRunRef.current !== id) return;
+    try {
+      const fresh = await api.get(id);
+      if (currentRunRef.current !== id || fresh.id !== id) return;
+      statusRef.current = fresh.status;
+      setRun(fresh);
+    } catch {
+      // The panel shows the run as it was; the next open reads it again.
+    }
   };
 
   const decide = async (seq: number, decision: DecideAgentApproval["decision"]): Promise<void> => {
@@ -286,14 +378,18 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
         const resumed = await api.resume(run.id);
         statusRef.current = resumed.status;
         setRun(resumed);
-        setResumeRequired(false);
+        setResumeFailed(false);
         setFollowVersion((previous) => previous + 1);
       } catch (cause) {
-        setResumeRequired(true);
+        setResumeFailed(true);
         setError(describeApiError(cause, "Approval was saved, but the run could not resume. Choose Resume run."));
       }
     } catch (cause) {
       setError(describeApiError(cause, "This approval could not be saved. Review it again."));
+      // The approval may have expired, or the decision may have been saved
+      // before the response was lost: show the run as the server has it.
+      // Nothing is approved or resumed automatically (#677, #682).
+      await reconcile(run.id);
     } finally {
       setBusy(null);
     }
@@ -307,7 +403,7 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
       const updated = await api.resume(run.id);
       statusRef.current = updated.status;
       setRun(updated);
-      setResumeRequired(false);
+      setResumeFailed(false);
       setFollowVersion((previous) => previous + 1);
     } catch (cause) {
       setError(describeApiError(cause, "Could not resume the run."));
@@ -324,7 +420,7 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
       const cancelled = await api.stop(run.id);
       statusRef.current = cancelled.status;
       setRun(cancelled);
-      setResumeRequired(false);
+      setResumeFailed(false);
       // A stream parked at an approval must wake up to show cancellation.
       setFollowVersion((previous) => previous + 1);
     } catch (cause) {
@@ -336,6 +432,6 @@ export function useAgentRun(api: AgentApi, enabled: boolean) {
 
   return {
     run, events, pendingApproval, modelCheck, checkingModel, error, connection, busy, resumeRequired,
-    start, open, forget, decide, resume, stop,
+    start, open, forget, refresh, decide, resume, stop,
   };
 }

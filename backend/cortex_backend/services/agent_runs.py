@@ -592,6 +592,32 @@ class AgentRuns:
         self._expire_active()
         return self._owned(run_id, owner)
 
+    def copy_available(self, run_id: str, *, owner: str) -> bool:
+        """Whether the run's work copy still exists in this process (#680).
+
+        A discarded or restart-orphaned run stays in history with its undo
+        checkpoint; only its copy is gone, and with it review and discard.
+        """
+        with self._lock:
+            self._owned(run_id, owner)
+            managed = self._live.get(run_id)
+            return managed is not None and managed.owner == owner
+
+    def resume_required(self, run_id: str, *, owner: str) -> bool:
+        """Whether the run is parked after a recorded decision, waiting for Resume (#682).
+
+        Recording a decision moves the run to running, but only an explicit
+        Resume schedules it. A client whose Resume request failed, or that
+        reopened the run, had no way to know Resume was still needed.
+        """
+        with self._lock:
+            run = self._owned(run_id, owner)
+            managed = self._live.get(run_id)
+            return (
+                managed is not None and managed.owner == owner and not managed.driving
+                and self._active_id == run_id and run.status == "running"
+            )
+
     def undo_available(self, run_id: str, *, owner: str) -> bool:
         """Report an owner-bound checkpoint, never local acceptance UI state.
 
@@ -697,6 +723,15 @@ class AgentRuns:
             managed.probe_cancel.set()
             managed.loop.cancel(run_id)
             current = self._owned(run_id, owner)
+            if current.status == "running" and not managed.driving:
+                # Parked after a recorded approval decision, waiting for a
+                # Resume that may never come. No worker will look at the
+                # cancellation, so the run used to stay running and keep the
+                # one Agent slot (#576). Nothing runs it, so end it here; the
+                # approved call never executes.
+                current = self._ledger().transition(
+                    run_id, owner=owner, status="cancelled", stop_reason="cancelled",
+                )
             if current.status in _TERMINAL and not managed.driving:
                 managed.terminal = True
                 if managed.shell is not None:

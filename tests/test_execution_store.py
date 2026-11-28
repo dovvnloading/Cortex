@@ -241,7 +241,7 @@ def test_artifact_store_is_hash_verified_bounded_and_cleaned(tmp_path):
         name="result.txt",
         content=content,
         mime_type="text/plain",
-        retention_seconds=1,
+        retention_seconds=60,
     )
     assert artifact.sha256 == hashlib.sha256(content).hexdigest()
     assert repository.read_artifact(artifact.artifact_id) == content
@@ -249,7 +249,7 @@ def test_artifact_store_is_hash_verified_bounded_and_cleaned(tmp_path):
         repository.publish_artifact(job.job_id, name="too-large.bin", content=b"x" * 65)
     with pytest.raises(ExecutionRepositoryError):
         repository.publish_artifact(job.job_id, name="..\\escape.txt", content=b"no")
-    future = (datetime.now(timezone.utc) + timedelta(seconds=10)).isoformat()
+    future = (datetime.now(timezone.utc) + timedelta(seconds=120)).isoformat()
     assert repository.cleanup_expired(now=future).artifacts == 1
     with pytest.raises(ExecutionRepositoryError):
         repository.read_artifact(artifact.artifact_id)
