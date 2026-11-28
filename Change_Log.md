@@ -269,6 +269,25 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
 - Agent checkpoints of a session that has ended can be restored or discarded
   from Saved recovery checkpoints, so they no longer fill the journal (#575;
   #749).
+- A storage tier that refuses a newer draft drops its older copy, so stale
+  text is never restored (#688; #750).
+- Generation options of deleted chats are pruned in memory as well as in
+  storage, so they cannot push out a chat that still exists (#689; #750).
+- A refreshed chat moves out of its folder when the server says it is
+  ungrouped (#690; #750).
+- After a group create whose outcome is unknown, New group starts from its
+  name and offers an explicit Abandon (#695; #750).
+- Footnote and "#section" links in answers move within the answer instead
+  of opening the app's start page in a new window (#700; #750).
+- Memories are read-only while a save is out, and a save overtaken by
+  another window reloads the saved list and keeps the unsaved edits (#701,
+  #702; #750).
+- A toast stays paused while it is hovered or focused, so a deletion's Undo
+  cannot expire under the pointer or keyboard (#710; #750).
+- Existing groups stay listed when one is created before the group list
+  arrives (#711; #750).
+- An older task list no longer undoes a confirmed approval (#722; #750).
+- Each crash screen copies its own details (#723; #750).
 - Stop ends an Agent run that is waiting to resume after an approval was
   recorded, and frees the Agent slot (#576; #751).
 - A web fetch approval shows the exact URL and that the request uses the
