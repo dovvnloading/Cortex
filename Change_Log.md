@@ -214,6 +214,20 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
 - A stopped answer that was saved is reported in the job's status too, not
   only in its events (#604; #748).
 - The API contract describes the artifact download as binary (#709; #748).
+- An Agent work copy's Git history gets its baseline before the model can
+  edit, so the first diff no longer counts the model's own edits as the
+  starting point (#582; #746).
+- The Agent's grep searches a folder whose name looks like a file name, such
+  as `src.py` (#581; #746).
+- Ignored files are left out before a work copy's size is checked, so a small
+  project with large ignored build output can be copied (#608; #746).
+- A later Agent run's changes can be accepted while an earlier run's undo
+  point remains (#580; #746).
+- Work copies left behind by an earlier run of Cortex are removed when the
+  Agent starts (#607; #746).
+- The Agent never stages a change the work copy cannot review or apply: a
+  file over the review limit is refused when written, and an oversized diff
+  is shown as such instead of being accepted blind (#583; #746).
 
 ### Security
 
