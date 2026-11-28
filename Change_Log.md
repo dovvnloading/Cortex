@@ -310,6 +310,16 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
 - The Agent starts in exactly the project folder the user approved, without
   trimming it (#684; #751).
 - The Agent timeline shows the plan a plan step carries (#584; #751).
+- A model download or pull is followed through a temporary 503 and keeps its
+  Cancel control (#712; #752).
+- A model admission keeps its request id after a 401, so the running job is
+  recovered once signed in again (#713; #752).
+- A GGUF runtime that failed to start no longer blocks every GGUF model: the
+  next send lets the backend try again (#716; #752).
+- A GGUF runtime that is still loaded is watched after another model is
+  chosen, so System settings show when it unloads (#717; #752).
+- A refused cancel restores only its own job's progress (#718; #752).
+- Embedding-only Ollama models are no longer offered for chat (#719; #752).
 
 ### Security
 

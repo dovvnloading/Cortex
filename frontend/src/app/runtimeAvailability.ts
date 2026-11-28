@@ -56,8 +56,12 @@ export function resolveRuntimeAvailability({
   }
   if (isGGUFModel(selectedModel)) {
     if (llamacppStatus.state === "failed") {
+      // A failed start is not the end: the backend starts the runtime again
+      // on the next request (and keeps its own crash-loop limits), for this
+      // model with corrected settings or for another model. Blocking every
+      // GGUF send here prevented exactly that request, until a restart (#716).
       return {
-        ready: false,
+        ready: true,
         reason: "gguf-runtime-failed",
         message: llamacppStatus.last_error ?? "The local GGUF runtime failed to start. Check System settings and try again.",
       };
@@ -109,4 +113,18 @@ export function llamacppPollInterval(
     default:
       return LLAMACPP_IDLE_POLL_MS;
   }
+}
+
+/**
+ * Whether the GGUF runtime's status needs watching: while a GGUF model is
+ * selected, and also while the runtime is anything but idle. Choosing an
+ * Ollama or cloud model does not unload a GGUF model; watching stopped
+ * anyway, so System settings kept saying it was loaded after the runtime
+ * unloaded it on its idle timeout (#717).
+ */
+export function shouldWatchLlamacpp(
+  selectedModelIsGGUF: boolean,
+  status: LlamaCppRuntimeStatus | null | undefined,
+): boolean {
+  return selectedModelIsGGUF || Boolean(status?.state && status.state !== "idle");
 }

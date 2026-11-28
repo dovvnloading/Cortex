@@ -23,7 +23,7 @@ import type { MemoryLoadState } from "../features/settings/MemoryPanel";
 import { blockStrayFileDrops } from "../lib/attachments";
 import { discardComposerDraft, pruneComposerDrafts } from "../lib/composerDraft";
 import { beginGroupCreate, clearGroupCreate } from "../lib/pendingGroupCreate";
-import { agentModelNames, cloudModelProvider, displayModelName, isGGUFModel, localModelNames } from "../lib/localModels";
+import { agentModelNames, chatModelNames, cloudModelProvider, displayModelName, isGGUFModel } from "../lib/localModels";
 import { ModelJobCancelledError } from "../lib/modelJobs";
 import { persistLatestWrite, type LatestWrite } from "../lib/latestWrite";
 import {
@@ -50,7 +50,7 @@ import { useSettingsStore } from "../stores/useSettingsStore";
 import { RouteBoundary } from "./ErrorBoundary";
 import { lazyRoute } from "./lazyRoute";
 import { useToast } from "./ToastProvider";
-import { llamacppPollInterval, resolveRuntimeAvailability } from "./runtimeAvailability";
+import { llamacppPollInterval, resolveRuntimeAvailability, shouldWatchLlamacpp } from "./runtimeAvailability";
 import { mergeExecutionTasks } from "../lib/executionTasks";
 
 type Props = { api?: CortexApi };
@@ -156,6 +156,16 @@ function scrubLauncherCredentials(): void {
   const nextHash = hash.toString();
   url.hash = nextHash ? `#${nextHash}` : "";
   window.history.replaceState(window.history.state ?? {}, "", `${url.pathname}${url.search}${url.hash}`);
+}
+
+/**
+ * Whether a refused model-admission POST proves the job was not admitted.
+ * A 401 does not: it is answered before the handler runs, so it says nothing
+ * about an earlier attempt with the same request id, and clearing that id
+ * orphaned a download the backend had already started (#713).
+ */
+function provesNotAdmitted(error: unknown): boolean {
+  return isDefinitiveRejection(error) && !(error instanceof ApiError && error.kind === "auth");
 }
 
 export function App({ api: providedApi }: Props) {
@@ -562,10 +572,11 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
       setLlamacppStatus(next);
     }
   }, [api, setLlamacppStatus]);
+  const watchLlamacpp = shouldWatchLlamacpp(selectedModelIsGGUF, liveLlamacppStatus);
   useVisiblePolling(
     refreshLlamacppStatus,
     llamacppPollInterval(liveLlamacppStatus, generationActive),
-    selectedModelIsGGUF,
+    watchLlamacpp,
     { backoff: true },
   );
   // A reply that finishes between two slow polls would leave the model picker
@@ -575,8 +586,8 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
   useEffect(() => {
     const ended = wasGenerationActiveRef.current && !generationActive;
     wasGenerationActiveRef.current = generationActive;
-    if (ended && selectedModelIsGGUF) refreshLlamacppStatus().catch(() => undefined);
-  }, [generationActive, selectedModelIsGGUF, refreshLlamacppStatus]);
+    if (ended && watchLlamacpp) refreshLlamacppStatus().catch(() => undefined);
+  }, [generationActive, watchLlamacpp, refreshLlamacppStatus]);
 
   const visibleExecutionTasks = system?.execution_preview_available
     ? executionTasks.filter((task) => shouldShowExecutionTask(task, system.started_at))
@@ -970,14 +981,14 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
       try {
         accepted = await api.pullModel(pending.model, pending.requestId);
       } catch (error) {
-        if (isDefinitiveRejection(error)) {
+        if (provesNotAdmitted(error)) {
           clearOllamaPullAdmission(pending.requestId);
           throw error;
         }
         try {
           accepted = await api.pullModel(pending.model, pending.requestId);
         } catch (retryError) {
-          if (isDefinitiveRejection(retryError)) clearOllamaPullAdmission(pending.requestId);
+          if (provesNotAdmitted(retryError)) clearOllamaPullAdmission(pending.requestId);
           throw retryError;
         }
       }
@@ -1071,14 +1082,14 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
     try {
       accepted = await api.downloadGGUFModel(pending.payload);
     } catch (error) {
-      if (isDefinitiveRejection(error)) {
+      if (provesNotAdmitted(error)) {
         clearGGUFAdmission(pending.payload.request_id);
         throw error;
       }
       try {
         accepted = await api.downloadGGUFModel(pending.payload);
       } catch (retryError) {
-        if (isDefinitiveRejection(retryError)) clearGGUFAdmission(pending.payload.request_id);
+        if (provesNotAdmitted(retryError)) clearGGUFAdmission(pending.payload.request_id);
         throw retryError;
       }
     }
@@ -1216,7 +1227,8 @@ function AuthenticatedWorkspace({ api, onSessionExpired }: { api: CortexApi; onS
   // unknown rather than empty: an empty stand-in with no connection report.
   const inventoryLoading = models === null;
   const inventory = models ?? LOADING_MODELS;
-  const localModels = localModelNames(inventory);
+  // Chat choices and availability use the models that can chat (#719).
+  const localModels = chatModelNames(inventory);
   const agentModels = agentModelNames(inventory);
   const chatModels = [...localModels, ...cloud.models];
   const hasLocalInventory = Array.isArray(inventory.installed_models) || Array.isArray(inventory.models);
