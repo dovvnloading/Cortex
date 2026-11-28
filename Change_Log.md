@@ -205,6 +205,15 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
 - Gemini and Bedrock streams end at their final event instead of waiting for
   the connection to close, and Stop ends a cloud generation while Vertex or
   Bedrock credentials are still loading (#655, #656, #657; #745).
+- An inline code example the model wrapped across lines is shown as code
+  instead of breaking the rest of the paragraph (#603; #748).
+- A closing tag inside a JSON string stays part of a model command instead of
+  cutting it short (#612; #748).
+- The model is told that earlier history was left out even when none of it
+  fits the window (#611; #748).
+- A stopped answer that was saved is reported in the job's status too, not
+  only in its events (#604; #748).
+- The API contract describes the artifact download as binary (#709; #748).
 
 ### Security
 
