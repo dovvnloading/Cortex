@@ -255,6 +255,20 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
   delete made in the sidebar meanwhile (#698; #747).
 - A code-execution refusal is announced even when only the status fallback
   delivered it (#699; #747).
+- A long final Agent answer is shortened without dropping its check results
+  (#610; #749).
+- Agent plan steps carry the plan's items and statuses (#584; #749).
+- An Agent run runs only the project check that was approved (#589; #749).
+- Every output chunk a sandboxed command wrote is kept (#609; #749).
+- An Agent run's time budget and Stop interrupt a model request, or a model
+  check, already in flight (#605, #606; #749).
+- A replayed Agent run stream always ends with the run's final status (#592;
+  #749).
+- Stop and the timeout end a workspace check's whole process tree, and a
+  check never starts for a workspace that was revoked (#590, #591; #749).
+- Agent checkpoints of a session that has ended can be restored or discarded
+  from Saved recovery checkpoints, so they no longer fill the journal (#575;
+  #749).
 - A storage tier that refuses a newer draft drops its older copy, so stale
   text is never restored (#688; #750).
 - Generation options of deleted chats are pruned in memory as well as in
