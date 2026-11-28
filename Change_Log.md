@@ -228,6 +228,33 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
 - The Agent never stages a change the work copy cannot review or apply: a
   file over the review limit is refused when written, and an oversized diff
   is shown as such instead of being accepted blind (#583; #746).
+- Retry after a failed or stopped regeneration regenerates the same answer
+  instead of sending the question again as a new turn (#671; #747).
+- A send accepted after the user opened another chat no longer leaves that
+  chat stuck on "Loading conversation..." (#672; #747).
+- Output that arrives after Stop no longer turns Stopping back into
+  Generating (#673; #747).
+- A successfully translated regeneration no longer keeps the earlier "could
+  not translate" note (#674; #747).
+- A regeneration sends the revision it was asked from, so a stale window
+  cannot replace a newer answer silently (#685; #747).
+- Drafts, staged attachments and a pending send are shared by every mount of
+  the chat page: a send or upload that finishes after a Settings round trip
+  no longer erases newer text, brings back a removed file, or leaves the
+  composer blocked (#686, #687, #697; #747).
+- A pending send keeps its replay key when the replay is refused with a 401,
+  and recovering a lost first message keeps the real chat's own draft, files
+  and settings (#691, #692; #747).
+- A generation stream ends at its final event, so a connection left open
+  afterwards no longer keeps the composer busy (#693; #747).
+- A dismissed or saved memory suggestion stays gone when the same answer
+  repeats it (#694; #747).
+- Request ids made without `crypto.randomUUID` now match the API's format
+  (#696; #747).
+- A transcript reload already in flight no longer undoes a rename, move or
+  delete made in the sidebar meanwhile (#698; #747).
+- A code-execution refusal is announced even when only the status fallback
+  delivered it (#699; #747).
 
 ### Security
 
