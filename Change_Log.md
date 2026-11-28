@@ -288,6 +288,28 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
   arrives (#711; #750).
 - An older task list no longer undoes a confirmed approval (#722; #750).
 - Each crash screen copies its own details (#723; #750).
+- Stop ends an Agent run that is waiting to resume after an approval was
+  recorded, and frees the Agent slot (#576; #751).
+- A web fetch approval shows the exact URL and that the request uses the
+  internet; one without a URL is not offered for approval (#675; #751).
+- The Agent page replays events a dropped stream missed, so a pending
+  approval or the final answer is not lost, and notices an approval that
+  expired while the run was parked (#676, #677; #751).
+- Undoing a fully accepted Agent run re-reads its staged changes instead of
+  hiding the work copy (#678; #751).
+- Agent cloud consent applies only to the model it was given for, so a
+  catalog change that picks another provider asks again (#679; #751).
+- Discarding a work copy from Agent run history keeps the run and its undo,
+  and the action is named "Discard work copy" (#680; #751).
+- The Agent changes review enforces the 32-file accept limit before
+  confirmation (#681; #751).
+- A run waiting for Resume after its approval keeps its Resume action when it
+  is reopened (#682; #751).
+- A late discard in Agent run history clears only the run it was for (#683;
+  #751).
+- The Agent starts in exactly the project folder the user approved, without
+  trimming it (#684; #751).
+- The Agent timeline shows the plan a plan step carries (#584; #751).
 - A model download or pull is followed through a temporary 503 and keeps its
   Cancel control (#712; #752).
 - A model admission keeps its request id after a 401, so the running job is

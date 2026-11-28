@@ -106,6 +106,40 @@ describe("AgentPage", () => {
     expect(screen.getByRole("checkbox", { name: /I approve Cortex reading/i, hidden: true })).not.toBeChecked();
   });
 
+  it("sends exactly the approved folder path, never a trimmed one (#684)", async () => {
+    const user = userEvent.setup();
+    const api = fakeClient();
+    page(api);
+    await user.click(screen.getByRole("button", { name: "Explain this project" }));
+    await user.type(screen.getByRole("textbox", { name: "Project folder" }), "/tmp/cortex-project ");
+    await user.click(screen.getByRole("checkbox", { name: /I approve Cortex reading and copying/i }));
+    await user.click(screen.getByRole("button", { name: "Start Agent" }));
+    await waitFor(() => expect(api.startAgentRun).toHaveBeenCalledWith(expect.objectContaining({
+      project_root: "/tmp/cortex-project ",
+    })));
+  });
+
+  it("asks for cloud consent again when a catalog change picks another provider (#679)", async () => {
+    const user = userEvent.setup();
+    const api = fakeClient();
+    const props = {
+      api: api as unknown as CortexApi, enabled: true, localModels: [] as string[],
+      selectedModel: "cloud:openai:gpt-4o",
+    };
+    const view = render(<AgentPage {...props} cloudModels={["cloud:openai:gpt-4o", "cloud:anthropic:claude-model"]} />);
+    await prepare(user);
+    await user.click(screen.getByRole("checkbox", { name: /explicitly approve sending project context to openai/i }));
+    expect(screen.getByRole("button", { name: "Start Agent" })).toBeEnabled();
+
+    view.rerender(<AgentPage {...props} cloudModels={["cloud:anthropic:claude-model"]} />);
+
+    expect(screen.getByRole("checkbox", { name: /explicitly approve sending project context to anthropic/i })).not.toBeChecked();
+    const start = screen.getByRole("button", { name: "Start Agent" });
+    expect(start).toBeDisabled();
+    await user.click(start);
+    expect(api.startAgentRun).not.toHaveBeenCalled();
+  });
+
   it("uses the existing ApprovalCard and posts only a one-time human decision before resuming", async () => {
     const user = userEvent.setup();
     const api = fakeClient();
@@ -515,6 +549,34 @@ describe("AgentPage", () => {
     expect(api.undoAgentChanges).not.toHaveBeenCalled();
   });
 
+  it("keeps the open run, with its undo, after history discards its work copy (#680)", async () => {
+    const user = userEvent.setup();
+    const api = fakeClient();
+    let copy = true;
+    api.agentRuns.mockImplementation(async () => ({ runs: [{ ...run, copy_available: copy }] }));
+    api.agentRun.mockImplementation(async () => ({ ...run, undo_available: true, copy_available: copy }));
+    api.discardAgentRun.mockImplementation(async () => { copy = false; return { discarded: true }; });
+    const changeset = api.agentChangeset.getMockImplementation()!;
+    // As the server does: no copy, no changeset.
+    api.agentChangeset.mockImplementation(async (runId: string) => {
+      if (!copy) throw new Error("copy unavailable");
+      return changeset(runId);
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    page(api);
+
+    await user.click(await screen.findByRole("button", { name: "Open run: Goal unavailable" }));
+    await screen.findByRole("alertdialog", { name: "Review agent changes" });
+    await user.keyboard("{Escape}");
+    await user.click(await screen.findByRole("button", { name: "Discard work copy: Goal unavailable" }));
+    await waitFor(() => expect(api.discardAgentRun).toHaveBeenCalledWith("run-1"));
+
+    // The run is still shown, and its review now offers recovery only.
+    expect(await screen.findByRole("button", { name: "Discard work copy: Goal unavailable" })).toBeDisabled();
+    expect(screen.getByRole("region", { name: "Current agent run" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Undo previously accepted changes" })).toBeVisible();
+  });
+
   it("offers separately confirmed recovery when a past work copy is gone", async () => {
     const user = userEvent.setup();
     const api = fakeClient();
@@ -534,6 +596,32 @@ describe("AgentPage", () => {
     await waitFor(() => expect(api.undoAgentChanges).toHaveBeenCalledWith("discarded-run", { confirmed: true }));
     expect(await screen.findByText("Restored original project files: app.py")).toBeVisible();
     expect(screen.queryByRole("button", { name: "Undo previously accepted changes" })).not.toBeInTheDocument();
+  });
+
+  it("re-reads the staged changes after undoing a fully accepted run (#678)", async () => {
+    const user = userEvent.setup();
+    const api = fakeClient();
+    const staged = {
+      path: "app.py", kind: "modify", baseline_sha256: "before", new_sha256: "after",
+      diff: "--- a/app.py\n+++ b/app.py\n@@ -1 +1 @@\n-value = 42\n+value = 43\n",
+    };
+    let undone = false;
+    api.agentChangeset.mockImplementation(async () => ({ run_id: "run-1", changes: undone ? [staged] : [] }));
+    api.agentRun.mockResolvedValue({ ...run, undo_available: true, copy_available: true });
+    api.undoAgentChanges.mockImplementation(async () => { undone = true; return { paths: ["app.py"] }; });
+    page(api);
+    await prepare(user);
+    await user.click(screen.getByRole("button", { name: "Start Agent" }));
+    const dialog = await screen.findByRole("alertdialog");
+    expect(within(dialog).getByText("No files to review.")).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "Undo previously accepted changes" }));
+    await user.click(within(dialog).getByRole("button", { name: "Confirm undo" }));
+
+    // The copy still holds the agent's edit, so it is staged for review again.
+    const review = await screen.findByRole("alertdialog");
+    expect(await within(review).findByRole("checkbox", { name: "Select app.py" })).toBeVisible();
+    expect(within(review).getByRole("button", { name: "Accept selected to project" })).toBeEnabled();
+    expect(api.agentChangeset).toHaveBeenCalledTimes(2);
   });
 
   it("offers confirmed recovery without asserting prior acceptance for an empty changeset", async () => {

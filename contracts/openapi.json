@@ -181,6 +181,11 @@
             "title": "Budgets",
             "type": "object"
           },
+          "copy_available": {
+            "default": false,
+            "title": "Copy Available",
+            "type": "boolean"
+          },
           "created": {
             "title": "Created",
             "type": "string"
@@ -200,6 +205,11 @@
           "project_root": {
             "title": "Project Root",
             "type": "string"
+          },
+          "resume_required": {
+            "default": false,
+            "title": "Resume Required",
+            "type": "boolean"
           },
           "status": {
             "title": "Status",
