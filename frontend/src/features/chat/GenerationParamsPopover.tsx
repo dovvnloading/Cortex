@@ -42,28 +42,60 @@ export function GenerationParamsPopover({ value, defaults, disabled = false, clo
       </Popover.Trigger>
       <PopoverContent className="params-popover" aria-label="Generation parameters" side="top" align="start" sideOffset={10}>
         {/* Mounted only while open, so each opening starts from the current overrides. */}
-        {cloud ? (
-          <div className="params-popover-body">
-            <strong>Chat parameters</strong>
-            <p className="muted-note">{CLOUD_SAMPLING_NOTE}</p>
-            <ContextWindowField cloud idPrefix="cloud-chat-params" values={resolveGenerationValues(baseline, override)} defaults={baseline}
-              onChange={(patch) => onChange(normalizeOverride({ ...override, ...patch }, baseline))} />
-          </div>
-        ) : <ParamsPanel override={override} baseline={baseline} onChange={onChange} />}
+        {cloud
+          ? <CloudParamsPanel override={override} baseline={baseline} onChange={onChange} />
+          : <ParamsPanel override={override} baseline={baseline} onChange={onChange} />}
       </PopoverContent>
     </Popover.Root>
   );
 }
 
-function ParamsPanel({
-  override,
-  baseline,
-  onChange,
-}: {
+type ParamsPanelProps = {
   override: GenerationOptionsOverride | null;
   baseline: GenerationValues;
   onChange: (next: GenerationOptionsOverride | null) => void;
-}) {
+};
+
+function ParamsHeader({ modified, onReset }: { modified: boolean; onReset: () => void }) {
+  return (
+    <div className="params-popover-header">
+      <div className="params-popover-title">
+        <strong>Chat parameters</strong>
+        <small>{modified ? "This chat differs from your defaults." : "This chat uses your defaults."}</small>
+      </div>
+      {modified && (
+        <button className="params-reset" type="button" aria-label="Reset to defaults" title="Use your defaults for this chat" onClick={onReset}>
+          <RotateCcw size={12} aria-hidden="true" />
+          <span>Reset</span>
+        </button>
+      )}
+    </div>
+  );
+}
+
+function ParamsHint() {
+  return <p className="params-popover-hint">Saved on this device for this chat. Defaults for every chat live in Settings → AI Model.</p>;
+}
+
+function CloudParamsPanel({ override, baseline, onChange }: ParamsPanelProps) {
+  const idPrefix = `cloud-chat-params-${useId().replace(/[^\w-]/g, "")}`;
+  const apply = (patch: GenerationPatch) => onChange(normalizeOverride({ ...override, ...patch }, baseline));
+
+  return (
+    <>
+      {/* Sampling overrides remain available if the chat returns to a local
+          model. Reset only the context budget that this panel exposes. */}
+      <ParamsHeader modified={override?.num_ctx != null} onReset={() => apply({ num_ctx: baseline.num_ctx })} />
+      <div className="params-popover-body">
+        <p className="muted-note">{CLOUD_SAMPLING_NOTE}</p>
+        <ContextWindowField cloud idPrefix={idPrefix} values={resolveGenerationValues(baseline, override)} defaults={baseline} onChange={apply} />
+      </div>
+      <ParamsHint />
+    </>
+  );
+}
+
+function ParamsPanel({ override, baseline, onChange }: ParamsPanelProps) {
   const idPrefix = `chat-params-${useId().replace(/[^\w-]/g, "")}`;
   const values = resolveGenerationValues(baseline, override);
   const advancedChanges = ADVANCED_FIELDS.filter((field) => override?.[field] != null).length;
@@ -77,18 +109,7 @@ function ParamsPanel({
 
   return (
     <>
-      <div className="params-popover-header">
-        <div className="params-popover-title">
-          <strong>Chat parameters</strong>
-          <small>{override ? "This chat differs from your defaults." : "This chat uses your defaults."}</small>
-        </div>
-        {override && (
-          <button className="params-reset" type="button" aria-label="Reset to defaults" title="Use your defaults for this chat" onClick={() => onChange(null)}>
-            <RotateCcw size={12} aria-hidden="true" />
-            <span>Reset</span>
-          </button>
-        )}
-      </div>
+      <ParamsHeader modified={Boolean(override)} onReset={() => onChange(null)} />
 
       <div className="params-popover-body">
         <PresetPicker idPrefix={idPrefix} values={values} onChange={apply} />
@@ -118,7 +139,7 @@ function ParamsPanel({
         </div>
       </div>
 
-      <p className="params-popover-hint">Saved on this device for this chat. Defaults for every chat live in Settings → AI Model.</p>
+      <ParamsHint />
     </>
   );
 }

@@ -19,7 +19,7 @@ import {
   type GenerationPatch,
 } from "../generation/GenerationControls";
 import type { ActiveModelJob, ModelJobKind, ModelProgress } from "../../stores/useModelStore";
-import { MemoryPanel, type MemoryLoadState } from "./MemoryPanel";
+import { MemoryPanel, type MemoryLoadState, type PendingMemoryChanges } from "./MemoryPanel";
 import type { ListGGUFFiles } from "../models/GGUFDownloadForm";
 import type { CloudCatalog } from "../../hooks/useCloudModels";
 import { CloudProvidersPanel } from "./CloudProvidersPanel";
@@ -160,8 +160,11 @@ export function SettingsPanel({
   const [section, setSection] = useState<SettingsSection>(() => new URLSearchParams(window.location.search).get("section") === "model" ? "model" : "general");
   // A separate editor holds permanent-memory changes that must be protected
   // by the SAME route and beforeunload guard as the settings document.
-  // null = clean; [] = unsaved removal of every remembered fact.
-  const [pendingMemoryEdits, setPendingMemoryEdits] = useState<string[] | null>(null);
+  // null = clean; a snapshot with no memos = unsaved removal of every fact.
+  const [pendingMemoryEdits, setPendingMemoryEdits] = useState<PendingMemoryChanges | null>(null);
+  const paneRef = useRef<HTMLDivElement>(null);
+  const [savingAll, setSavingAll] = useState(false);
+  const saveInFlightRef = useRef(false);
   // Adopt fields changed elsewhere while keeping local edits. This happens
   // while rendering rather than in an effect so that `dirty` below is never
   // computed against a draft that has not caught up: an effect would show
@@ -297,26 +300,47 @@ export function SettingsPanel({
     return saved;
   };
 
-  const saveAndLeave = async () => {
-    setLeaveSaving(true);
-    let saved = false;
+  const saveAllChanges = async () => {
+    if (saving || memoryBusy || saveInFlightRef.current) return false;
+    saveInFlightRef.current = true;
+    setSavingAll(true);
     try {
       // Permanent memory and settings use independent CAS documents. Save the
       // memory draft first, and never proceed to an unchanged settings PUT.
       // On a memory conflict/failed write, KEEP the editor and its pending
       // rows mounted; the workspace callback reports the conflict.
-      if (!memoryBusy) {
-        if (pendingMemoryEdits !== null) await onReplaceMemory(pendingMemoryEdits);
-        // `undefined` is a successful legacy onSave result; null means failure.
-        saved = !settingsDirty || (await saveDraft()) !== null;
+      if (pendingMemoryEdits !== null) {
+        await onReplaceMemory(pendingMemoryEdits.memos);
+        pendingMemoryEdits.onSaved();
       }
+      // `undefined` is a successful legacy onSave result; null means failure.
+      return !settingsDirty || (await saveDraft()) !== null;
     } catch {
-      saved = false;
+      return false;
     } finally {
-      setLeaveSaving(false);
+      saveInFlightRef.current = false;
+      setSavingAll(false);
     }
+  };
+
+  const saveAndLeave = async () => {
+    setLeaveSaving(true);
+    const saved = await saveAllChanges();
+    setLeaveSaving(false);
     settleLeave(saved);
   };
+
+  const changeSection = (next: SettingsSection) => {
+    if (section === next) return;
+    setSection(next);
+    // Every category starts with its heading, even after scrolling a long
+    // model or memory page. The mounted memory editor still retains its draft.
+    if (paneRef.current) paneRef.current.scrollTop = 0;
+  };
+  const saveBusy = saving || savingAll || memoryBusy;
+  const saveStatus = saveBusy ? "Saving changes…"
+    : pendingMemoryEdits !== null ? settingsDirty ? "Settings and memory ready to save" : "Memory changes ready to save"
+    : settingsDirty ? "Changes ready to save" : "All changes saved";
 
   return (
     <section className="settings-dialog" aria-labelledby="settings-title">
@@ -339,21 +363,24 @@ export function SettingsPanel({
               className={`settings-tab ${section === item.id ? "settings-tab-active" : ""}`}
               type="button"
               key={item.id}
+              id={`settings-category-${item.id}`}
               aria-label={item.label}
               aria-current={section === item.id ? "page" : undefined}
-              onClick={() => setSection(item.id)}
+              aria-controls="settings-pane"
+              onClick={() => changeSection(item.id)}
             >
               <span><strong>{item.label}</strong><small>{item.detail}</small></span>
             </button>
           })}
         </nav>
 
-        <div className="settings-pane">
+        <div className="settings-pane" id="settings-pane" ref={paneRef} role="region" aria-labelledby={`settings-category-${section}`}>
           {section === "general" && (
             <section className="settings-section" aria-labelledby="general-settings-title">
               <div className="section-heading">
                 <p className="eyebrow">GENERAL</p>
                 <h3 id="general-settings-title">Appearance and responses</h3>
+                <p className="settings-section-description">Choose your theme and how Cortex handles local tasks.</p>
               </div>
               <div className="settings-form">
                 <div className="field-label">
@@ -396,6 +423,7 @@ export function SettingsPanel({
               <div className="section-heading">
                 <p className="eyebrow">AI MODEL</p>
                 <h3 id="model-settings-title">Model and generation</h3>
+                <p className="settings-section-description">Choose your model and the defaults for new conversations.</p>
               </div>
               <div className="settings-form">
                 <section className="settings-group" aria-labelledby="chat-model-group">
@@ -485,12 +513,13 @@ export function SettingsPanel({
               <div className="section-heading">
                 <p className="eyebrow">MEMORY</p>
                 <h3 id="memory-settings-title">Permanent memory</h3>
+                <p className="settings-section-description">Keep useful facts available across your conversations.</p>
               </div>
               <label className="toggle-row" htmlFor="memory-enabled">
                 <span><strong>Use permanent memory</strong><small>Allow relevant saved facts in generation context.</small></span>
                 <input id="memory-enabled" type="checkbox" checked={memory.enabled ?? true} onChange={(event) => update({ memory: { ...memory, enabled: event.target.checked } })} />
               </label>
-              <MemoryPanel memos={memos} load={memoryLoad} onRetry={onRetryMemory} busy={memoryBusy} onAdd={onAddMemory} onReplace={onReplaceMemory} onClear={onClearMemory} onPendingChange={setPendingMemoryEdits} />
+              <MemoryPanel memos={memos} load={memoryLoad} onRetry={onRetryMemory} busy={memoryBusy || savingAll} onAdd={onAddMemory} onReplace={onReplaceMemory} onClear={onClearMemory} onPendingChange={setPendingMemoryEdits} externalSave />
           </section>
 
           {section === "translation" && (
@@ -498,6 +527,7 @@ export function SettingsPanel({
               <div className="section-heading">
                 <p className="eyebrow">TRANSLATION</p>
                 <h3 id="translation-settings-title">Response translation</h3>
+                <p className="settings-section-description">Read replies in your preferred language using a local model.</p>
               </div>
               <div className="settings-form">
                 <label className="toggle-row" htmlFor="translation-enabled">
@@ -574,9 +604,10 @@ export function SettingsPanel({
       </div>
 
       <footer className="settings-dialog-footer">
+        <span className={`settings-save-status${dirty ? " settings-save-status-dirty" : ""}`} role="status" aria-label="Save status">{saveStatus}</span>
         <button className="button button-secondary" type="button" onClick={onClose}>Close</button>
-        <button className="button button-primary" type="button" onClick={() => void saveDraft()} disabled={saving || !settingsDirty}>
-          <Save aria-hidden="true" size={16} /> {saving ? "Saving..." : "Save settings"}
+        <button className="button button-primary" type="button" onClick={() => void saveAllChanges()} disabled={saveBusy || !dirty}>
+          <Save aria-hidden="true" size={16} /> {saving || savingAll ? "Saving..." : section === "memory" || pendingMemoryEdits !== null ? "Save changes" : "Save settings"}
         </button>
       </footer>
 

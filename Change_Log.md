@@ -15,6 +15,13 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
 
 ### Changed
 
+- Refine the composer, thread library, and Settings without changing the warm
+  neutral and copper visual identity. Thread titles have their own full-width
+  reading area above dates and actions, with a full-row selection target.
+  Settings categories and generation controls adapt to the space beside the
+  library, and category descriptions and persistent save feedback clarify
+  where changes apply. Local and cloud chat parameter panels share the same
+  header, reset control, and scope hint.
 - Replace the Cortex icon with a new mark: one strip, paper on one face and
   copper on the other, makes a single half-twist and lays its end over its own
   beginning -- a Möbius band that closes like an ouroboros, and whose loop
@@ -39,6 +46,22 @@ cut, `[Unreleased]` becomes `## [<version>] - <date>`.
 
 ### Fixed
 
+- Keep composer controls stationary when focus reveals the keyboard hint,
+  and show complete runtime recovery messages below the toolbar. Attachment
+  controls have clearer disabled and keyboard-focus states; removing an
+  attachment returns focus to the message field, whose accessible description
+  now includes request and attachment errors. Desktop notifications no longer
+  cover the Send control while confirming model or settings changes.
+- Make the compact thread library a keyboard-contained drawer with a close
+  control, Escape dismissal, and focus restoration. Nested dialogs retain
+  their drafts across window resizing, and Escape closes a Move menu before
+  dismissing the drawer. Thread actions no longer cover titles or dates;
+  narrow delete confirmations retain an outer margin.
+- Include unadded memory text in the Settings leave guard and persistent Save
+  action. Save pending memory and settings through their existing independent
+  writes, retain drafts on failure, and preserve newer input during a save.
+  Switching Settings categories returns the scroll position to the heading,
+  and the selected category keeps its underline in compact layouts.
 - The release-signing script no longer deletes an existing `-WorkDirectory`:
   it accepts only a new or empty directory and by default uses a fresh one per
   run. It refuses a release that is not a draft before downloading anything,

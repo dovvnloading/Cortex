@@ -190,6 +190,7 @@ describe("MessageComposer", () => {
 
     expect(screen.getByRole("alert")).toHaveTextContent("Your message is still here.");
     expect(screen.getByLabelText("Message Cortex")).toHaveValue("Preserved");
+    expect(screen.getByLabelText("Message Cortex")).toHaveAccessibleDescription(/The response could not be started\. Your message is still here\./);
   });
 
   it("keeps the file picker inside the composer and forwards the selected file", async () => {
@@ -222,7 +223,37 @@ describe("MessageComposer", () => {
 
     expect(screen.getByText("photo.png")).toBeInTheDocument();
     expect(screen.getByRole("alert")).toHaveTextContent("cannot accept images");
+    expect(screen.getByLabelText("Message Cortex")).toHaveAccessibleDescription(/Selected model cannot accept images\./);
     expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  });
+
+  it("returns keyboard focus to the draft after removing an attachment", async () => {
+    const user = userEvent.setup();
+    const attachment: ChatAttachment = {
+      attachment_id: "document-1", filename: "notes.md", mime_type: "text/markdown",
+      size: 12, sha256: "b".repeat(64), kind: "document", expires_at: "2099-01-01T00:00:00Z",
+    };
+    const onRemoveAttachment = vi.fn();
+    const { rerender } = render(<ComposerHarness attachments={[attachment]} onRemoveAttachment={onRemoveAttachment} />);
+
+    screen.getByRole("button", { name: "Remove notes.md" }).focus();
+    await user.keyboard("{Enter}");
+    expect(onRemoveAttachment).toHaveBeenCalledWith("document-1");
+    rerender(<ComposerHarness attachments={[]} onRemoveAttachment={onRemoveAttachment} />);
+
+    await waitFor(() => expect(screen.getByRole("textbox", { name: "Message Cortex" })).toHaveFocus());
+    await user.type(screen.getByRole("textbox", { name: "Message Cortex" }), "Continue writing");
+    expect(screen.getByRole("textbox", { name: "Message Cortex" })).toHaveValue("Continue writing");
+  });
+
+  it("describes attachment errors from the draft and gives a disabled picker a visible state", () => {
+    const { container } = render(<MessageComposer value="Draft" phase="ready" selectedModel="local-chat:7b" localModels={["local-chat:7b"]}
+      attachmentError="This document is too large. Choose a smaller file."
+      onValueChange={vi.fn()} onSubmit={vi.fn()} onSelectModel={vi.fn()} onStop={vi.fn()} />);
+
+    expect(screen.getByRole("textbox", { name: "Message Cortex" })).toHaveAccessibleDescription(/This document is too large\. Choose a smaller file\./);
+    expect(screen.getByLabelText("Attach images or documents")).toBeDisabled();
+    expect(container.querySelector(".composer-attach-control")).toHaveClass("composer-attach-control-disabled");
   });
 
   it("keeps optional context above a stable writing toolbar", () => {
@@ -247,19 +278,23 @@ describe("MessageComposer", () => {
     expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
   });
 
-  it("marks only the focus-driven keyboard hint as droppable", async () => {
+  it("keeps keyboard instructions separate from live operational status", async () => {
     const user = userEvent.setup();
     const { rerender } = render(<ComposerHarness />);
+    const hint = screen.getByText("Enter to send · Shift+Enter for a new line");
+    expect(hint).not.toHaveAttribute("data-visible");
+    expect(hint.closest('[role="status"]')).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message Cortex" })).toHaveAccessibleDescription(/Enter to send/);
 
     await user.click(screen.getByRole("textbox", { name: "Message Cortex" }));
-    const status = screen.getByRole("status");
-    expect(status).toHaveTextContent("Enter to send · Shift+Enter for a new line");
-    expect(status).toHaveClass("composer-status-hint");
+    expect(hint).toHaveAttribute("data-visible");
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
 
-    // Phase messages don't follow focus, so they never move the toolbar
-    // mid-click and must stay visible at every width.
     rerender(<ComposerHarness phase="unavailable" />);
-    expect(screen.getByRole("status")).not.toHaveClass("composer-status-hint");
+    expect(hint).not.toHaveAttribute("data-visible");
+    expect(screen.getByRole("status")).toHaveTextContent("The local runtime is unavailable.");
+    expect(screen.getByRole("status").closest(".composer-toolbar")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Message Cortex" })).toHaveAccessibleDescription("The local runtime is unavailable.");
   });
 
   it("keeps coding requests in the normal chat flow instead of exposing an editor", () => {
@@ -316,6 +351,9 @@ describe("MessageComposer", () => {
 
       renderWithRuntime("failed", { last_error: "Vulkan device lost." });
       expect(screen.getByText("Failed to start")).toHaveAttribute("title", "Vulkan device lost.");
+      expect(screen.getByRole("status")).toHaveTextContent("Vulkan device lost.");
+      expect(screen.getByText("Failed to start").closest(".composer-toolbar")).toBeNull();
+      expect(screen.getByRole("textbox", { name: "Message Cortex" })).toHaveAccessibleDescription(/Failed to start Vulkan device lost\./);
     });
 
     it("says a runtime that failed closed needs a restart instead of 'Not loaded yet'", () => {

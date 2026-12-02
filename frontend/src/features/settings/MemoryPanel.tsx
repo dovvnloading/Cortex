@@ -1,5 +1,5 @@
 import { Eraser, Plus, RefreshCw, Trash2, Save, Undo2 } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertDialog, DialogContent } from "../../shared/ui/Dialog";
 
 /** Where the list came from. The store is read when Settings opens, and that read can fail. */
@@ -10,6 +10,12 @@ export type MemoryLoadState =
 
 const READY: MemoryLoadState = { status: "ready" };
 
+export type PendingMemoryChanges = {
+  memos: string[];
+  /** Acknowledge this exact draft without clearing anything typed later. */
+  onSaved: () => void;
+};
+
 type Props = {
   memos: string[];
   load?: MemoryLoadState;
@@ -18,8 +24,10 @@ type Props = {
   onAdd: (memo: string) => Promise<void>;
   onReplace: (memos: string[]) => Promise<void>;
   onClear: (expectedMemos: string[]) => Promise<void>;
-  /** Tell Settings about local edits/removals so its navigation guard protects them. */
-  onPendingChange?: (memos: string[] | null) => void;
+  /** Tell Settings about every unsaved edit, including the new-memory field. */
+  onPendingChange?: (changes: PendingMemoryChanges | null) => void;
+  /** Settings owns one persistent Save action for both settings and memories. */
+  externalSave?: boolean;
 };
 
 type DraftRow = {
@@ -33,11 +41,12 @@ type DraftRow = {
   removed?: boolean;
 };
 
-export function MemoryPanel({ memos, load = READY, onRetry, busy, onAdd, onReplace, onClear, onPendingChange }: Props) {
+export function MemoryPanel({ memos, load = READY, onRetry, busy, onAdd, onReplace, onClear, onPendingChange, externalSave = false }: Props) {
   const [memo, setMemo] = useState("");
   const [draft, setDraft] = useState<DraftRow[]>(
     () => memos.map((value, id) => ({ id, value, origin: value })),
   );
+  const [completedSaves, setCompletedSaves] = useState(0);
 
   // `memos` is the authoritative list the server returned. The draft was
   // seeded from it once and never re-derived, so an entry the server
@@ -50,12 +59,16 @@ export function MemoryPanel({ memos, load = READY, onRetry, busy, onAdd, onRepla
   // surviving row's in-progress value across by matching on the server value
   // it came from, and build a fresh row only for genuinely new entries.
   const lastServerMemos = useRef(memos);
+  const lastReconciledSave = useRef(completedSaves);
   useEffect(() => {
     const previous = lastServerMemos.current;
     const changed =
       previous.length !== memos.length || previous.some((value, index) => value !== memos[index]);
-    if (!changed) return;
+    // A successful replace can return the same list (remove A, then add A).
+    // It still acknowledges the submitted removals and must rebuild the rows.
+    if (!changed && lastReconciledSave.current === completedSaves) return;
     lastServerMemos.current = memos;
+    lastReconciledSave.current = completedSaves;
     setDraft((current) => {
       const byOrigin = new Map<string, DraftRow[]>();
       for (const row of current) {
@@ -72,10 +85,12 @@ export function MemoryPanel({ memos, load = READY, onRetry, busy, onAdd, onRepla
           : { id: nextId++, value, origin: value };
       });
     });
-  }, [memos]);
+  }, [memos, completedSaves]);
 
   const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (busy) return;
+    const submitted = memo;
     const value = memo.trim();
     if (!value) return;
     void onAdd(value).then(() => {
@@ -84,7 +99,9 @@ export function MemoryPanel({ memos, load = READY, onRetry, busy, onAdd, onRepla
         const id = current.reduce((highest, item) => Math.max(highest, item.id), -1) + 1;
         return [...current, { id, value, origin: value }];
       });
-      setMemo("");
+      // The add field remains usable while the request is in flight. An
+      // acknowledgement belongs to the submitted text, not a newer draft.
+      setMemo((current) => current === submitted ? "" : current);
     }).catch(() => undefined);
   };
 
@@ -112,20 +129,43 @@ export function MemoryPanel({ memos, load = READY, onRetry, busy, onAdd, onRepla
     setDraft((current) => current.map((row) => row.id === id ? { ...row, removed } : row));
   };
 
-  // Anything the server has not seen: an edited value or a pending removal.
+  // Anything the server has not seen: an edited value, a pending removal, or
+  // a fact typed into the add field. The latter must not vanish on navigation.
   // Rows added through the form are saved by then and carry `value === origin`.
   // The server trims what it stores, so a trailing space alone is no change --
   // and would otherwise stay flagged as unsaved after a save that trimmed it.
-  const dirty = draft.some((row) => row.removed || row.value.trim() !== row.origin);
+  const dirty = Boolean(memo.trim()) || draft.some((row) => row.removed || row.value.trim() !== row.origin);
+  const pendingMemos = useMemo(() => {
+    const values = draft.filter((row) => !row.removed).map((row) => row.value);
+    return memo.trim() ? [...values, memo.trim()] : values;
+  }, [draft, memo]);
+  const acknowledgeSave = useCallback(() => {
+    const submittedRows = new Map(draft.map((row) => [row.id, row]));
+    setDraft((current) => current.flatMap((row) => {
+      const submitted = submittedRows.get(row.id);
+      if (!submitted) return [row];
+      if (submitted.removed && row.removed) return [];
+      // After replacing A with B, B is this row's saved origin. Keeping A as
+      // its origin would misapply B to a *new* A returned in the same response.
+      return [{
+        ...row,
+        value: row.value === submitted.value ? submitted.value.trim() : row.value,
+        origin: submitted.removed ? "" : submitted.value.trim(),
+      }];
+    }));
+    setCompletedSaves((current) => current + 1);
+    setMemo((current) => current === memo ? "" : current);
+  }, [draft, memo]);
   // The parent owns the page-level leave guard. Null means no pending edits;
   // [] is deliberately different: removing every row is an unsaved change.
   useEffect(() => {
-    onPendingChange?.(dirty ? draft.filter((row) => !row.removed).map((row) => row.value) : null);
-  }, [draft, dirty, onPendingChange]);
+    onPendingChange?.(dirty ? { memos: pendingMemos, onSaved: acknowledgeSave } : null);
+  }, [pendingMemos, acknowledgeSave, dirty, onPendingChange]);
 
   const saveChanges = () => {
+    if (busy) return;
     // Failures are reported by the workspace callback; the draft is kept.
-    void onReplace(draft.filter((row) => !row.removed).map((row) => row.value)).catch(() => undefined);
+    void onReplace(pendingMemos).then(acknowledgeSave).catch(() => undefined);
   };
 
   const heading = (
@@ -198,10 +238,10 @@ export function MemoryPanel({ memos, load = READY, onRetry, busy, onAdd, onRepla
         <p className="empty-state">No permanent memories stored.</p>
       )}
       <div className="memory-actions">
-        {memos.length > 0 && <button className="button button-secondary" type="button" onClick={saveChanges} disabled={busy || !dirty}><Save aria-hidden="true" size={16} /> Save changes</button>}
+        {!externalSave && (memos.length > 0 || memo.trim()) && <button className="button button-secondary" type="button" onClick={saveChanges} disabled={busy || !dirty}><Save aria-hidden="true" size={16} /> Save changes</button>}
         {draft.length > 0 && <button className="button button-quiet danger-action" type="button" onClick={() => setClearSnapshot([...memos])} disabled={busy}><Eraser aria-hidden="true" size={16} /> Clear all</button>}
         {/* Always present, so a screen reader hears the text appear. */}
-        <span className="memory-unsaved" role="status">{dirty ? "Unsaved changes" : ""}</span>
+        {!externalSave && <span className="memory-unsaved" role="status">{dirty ? "Unsaved changes" : ""}</span>}
       </div>
       {clearSnapshot !== null && <ClearMemoriesDialog busy={busy || clearing} onClose={() => setClearSnapshot(null)} onConfirm={confirmClear} />}
     </section>

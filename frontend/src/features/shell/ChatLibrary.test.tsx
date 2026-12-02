@@ -41,6 +41,39 @@ function renderLibrary(overrides: Partial<React.ComponentProps<typeof ChatLibrar
 }
 
 describe("ChatLibrary", () => {
+  it("keeps the title as the row name and exposes its separate date as a description", () => {
+    const date = new Date(2026, 5, 1, 12);
+    const title = "Investigating memory pressure during multi-gigabyte CSV imports on Windows";
+    renderLibrary({ chats: [
+      { ...chat("dated", title), timestamp: date.toISOString() },
+      { ...chat("undated", "Imported without a date"), timestamp: "not recorded" },
+    ] });
+
+    const select = screen.getByRole("button", { name: title });
+    const time = screen.getByRole("time");
+    expect(select).toHaveAccessibleDescription(new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(date));
+    expect(select).toHaveAttribute("aria-describedby", time.id);
+    expect(select).not.toContainElement(time);
+    expect(screen.getByRole("button", { name: "Imported without a date" })).not.toHaveAttribute("aria-describedby");
+  });
+
+  it("keeps the explicit row actions independent from selecting the thread", async () => {
+    const user = userEvent.setup();
+    const saved = chat("c1", "Reading large CSV exports", "g1");
+    const { props } = renderLibrary({ chats: [saved], groups: [group("g1", "Research")] });
+    const actions = screen.getByRole("group", { name: "Actions for Reading large CSV exports" });
+
+    expect(within(actions).getByRole("button", { name: "Move Reading large CSV exports to a group" })).toBeEnabled();
+    await user.click(within(actions).getByRole("button", { name: "Rename Reading large CSV exports" }));
+    expect(props.onRenameChat).toHaveBeenCalledWith(saved);
+    await user.click(within(actions).getByRole("button", { name: "Delete Reading large CSV exports" }));
+    expect(props.onDeleteChat).toHaveBeenCalledWith(saved);
+    expect(props.onSelectChat).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole("button", { name: "Reading large CSV exports" }));
+    expect(props.onSelectChat).toHaveBeenCalledWith("c1");
+  });
+
   it("orders local calendar months newest first, preserving row order and undated threads", () => {
     const june = new Date(2026, 5, 1, 0, 1);
     const earlierYear = new Date(2025, 5, 10, 12);

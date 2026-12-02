@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -97,6 +97,31 @@ describe("MemoryPanel", () => {
 
     expect(await screen.findByRole("textbox", { name: "New memory" })).toHaveValue("Failed memory");
     expect(screen.queryByRole("textbox", { name: "Memory 1" })).not.toBeInTheDocument();
+  });
+
+  it("does not erase a newer add-field draft when the submitted fact finishes saving", async () => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    const onAdd = vi.fn<(memo: string) => Promise<void>>(() => new Promise((resolve) => { finish = resolve; }));
+    render(
+      <MemoryPanel
+        memos={[]}
+        busy={false}
+        onAdd={onAdd}
+        onReplace={vi.fn().mockResolvedValue(undefined)}
+        onClear={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    const input = screen.getByRole("textbox", { name: "New memory" });
+    await user.type(input, "Submitted fact");
+    await user.click(screen.getByRole("button", { name: "Add memory" }));
+    await user.clear(input);
+    await user.type(input, "Newer draft");
+    await act(async () => { finish(); });
+
+    expect(onAdd).toHaveBeenCalledExactlyOnceWith("Submitted fact");
+    expect(input).toHaveValue("Newer draft");
+    expect(screen.getByRole("textbox", { name: "Memory 1" })).toHaveValue("Submitted fact");
   });
 
   it("only clears the draft after clear succeeds", async () => {
