@@ -157,6 +157,7 @@ test("keeps a multiline draft when generation acceptance fails", async ({ page }
 });
 
 test("selects and persists a model from the composer picker", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
   await stubWorkspace(page);
   await page.goto("/#bootstrap=launcher-token");
   await waitForNewChatComposer(page);
@@ -176,6 +177,9 @@ test("selects and persists a model from the composer picker", async ({ page }) =
   await option.click();
   await expect(page.getByRole("button", { name: "Selected local model: local-chat:13b" })).toBeVisible();
   await expect(page.getByText("local-chat:13b is ready for local chat.")).toBeVisible();
+  await page.getByLabel("Message Cortex").fill("Continue with the selected model.");
+  // A confirmation must leave the composer actionable while it is visible.
+  await page.getByRole("button", { name: "Send message" }).click({ trial: true, timeout: 1500 });
 });
 
 test("keeps composer model options inside a compact viewport", async ({ page }) => {
@@ -294,28 +298,59 @@ test.describe("compact window", () => {
   });
 });
 
-test("clips a long runtime status before the send control", async ({ page }) => {
-  await stubWorkspace(page, {
-    models: ["local-chat:7b"],
-    connectionSuccess: false,
-    connectionMessage: "Could not connect to Ollama. Please start Ollama and retry this local runtime connection.",
+for (const width of [800, 900]) {
+  test(`keeps the Parameters control still while it receives focus at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 700 });
+    await stubWorkspace(page, { models: ["local-chat:7b"] });
+    await page.goto("/#bootstrap=launcher-token");
+    await waitForNewChatComposer(page);
+
+    const trigger = page.getByRole("button", { name: "Generation parameters for this chat" });
+    const before = await trigger.boundingBox();
+    expect(before).not.toBeNull();
+    await page.mouse.move(before!.x + before!.width / 2, before!.y + before!.height / 2);
+    await page.mouse.down();
+    await expect(trigger).toBeFocused();
+    const during = await trigger.boundingBox();
+    expect(during).toEqual(before);
+    await page.mouse.up();
+
+    await expect(page.getByRole("dialog", { name: "Generation parameters" })).toBeVisible();
   });
-  await page.goto("/#bootstrap=launcher-token");
-  await waitForNewChatComposer(page);
+}
 
-  const surface = page.locator(".composer-surface");
-  const meta = page.locator(".composer-toolbar-trailing");
-  const status = page.locator(".composer-status");
-  const send = page.getByRole("button", { name: "Send message" });
-  await expect(surface).toBeVisible();
-  await expect(meta).toContainText("Could not connect to Ollama.");
+for (const width of [390, 900, 1280]) {
+  test(`shows the complete runtime recovery instruction without crowding Send at ${width}px`, async ({ page }) => {
+    const message = "Could not connect to Ollama. Please start Ollama and retry this local runtime connection.";
+    await page.setViewportSize({ width, height: 700 });
+    await stubWorkspace(page, {
+      models: ["local-chat:7b"],
+      connectionSuccess: false,
+      connectionMessage: message,
+    });
+    await page.goto("/#bootstrap=launcher-token");
+    await waitForNewChatComposer(page);
 
-  const statusBox = await status.boundingBox();
-  const sendBox = await send.boundingBox();
-  expect(statusBox).not.toBeNull();
-  expect(sendBox).not.toBeNull();
-  expect(statusBox!.x + statusBox!.width).toBeLessThanOrEqual(sendBox!.x - 6);
-});
+    const status = page.locator(".composer-status");
+    const send = page.getByRole("button", { name: "Send message" });
+    await expect(status).toHaveText(message);
+    await expect(status).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Message Cortex" })).toHaveAccessibleDescription(message);
+    const statusBox = await status.boundingBox();
+    const sendBox = await send.boundingBox();
+    expect(statusBox).not.toBeNull();
+    expect(sendBox).not.toBeNull();
+    expect(statusBox!.y).toBeGreaterThanOrEqual(sendBox!.y + sendBox!.height);
+    const layout = await status.evaluate((element) => ({
+      scrollWidth: element.scrollWidth, width: element.clientWidth,
+      scrollHeight: element.scrollHeight, height: element.clientHeight,
+      documentWidth: document.documentElement.scrollWidth, viewportWidth: window.innerWidth,
+    }));
+    expect(layout.scrollWidth).toBeLessThanOrEqual(layout.width);
+    expect(layout.scrollHeight).toBeLessThanOrEqual(layout.height);
+    expect(layout.documentWidth).toBeLessThanOrEqual(layout.viewportWidth);
+  });
+}
 
 test("stages a document as a composer chip and sends only its opaque metadata", async ({ page }) => {
   let stagedRequests = 0;

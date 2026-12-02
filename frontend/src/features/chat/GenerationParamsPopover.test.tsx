@@ -128,9 +128,35 @@ describe("GenerationParamsPopover", () => {
     expect(screen.getByRole("button", { name: "Generation parameters for this chat" })).not.toHaveClass("params-trigger-active");
     const dialog = await openPopover(user);
     expect(within(dialog).getByText(/The cloud provider controls sampling/)).toBeVisible();
+    expect(within(dialog).getByText("This chat uses your defaults.")).toBeVisible();
+    expect(within(dialog).getByText(/Saved on this device for this chat\./)).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "Reset to defaults" })).not.toBeInTheDocument();
     expect(within(dialog).queryByText("Temperature")).toBeNull();
     await user.click(within(dialog).getByRole("radio", { name: "16,384 tokens" }));
     expect(onChange).toHaveBeenLastCalledWith({ temperature: 0.2, num_ctx: 16384 });
+  });
+
+  it("resets the cloud context budget while retaining dormant local sampling overrides", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<GenerationParamsPopover cloud value={{ num_ctx: 16384, temperature: 0.2, seed: 7 }} defaults={DEFAULTS} onChange={onChange} />);
+
+    const dialog = await openPopover(user);
+    expect(within(dialog).getByText("This chat differs from your defaults.")).toBeVisible();
+    await user.click(within(dialog).getByRole("button", { name: "Reset to defaults" }));
+
+    expect(onChange).toHaveBeenLastCalledWith({ temperature: 0.2, seed: 7 });
+  });
+
+  it("clears the override when only the cloud context budget differs", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    render(<GenerationParamsPopover cloud value={{ num_ctx: 16384 }} defaults={DEFAULTS} onChange={onChange} />);
+
+    const dialog = await openPopover(user);
+    await user.click(within(dialog).getByRole("button", { name: "Reset to defaults" }));
+
+    expect(onChange).toHaveBeenLastCalledWith(null);
   });
 
   it("resets a single field without touching the others", async () => {

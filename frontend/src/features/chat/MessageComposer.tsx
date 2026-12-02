@@ -127,6 +127,9 @@ export function MessageComposer({
   const [submissionPending, setSubmissionPending] = useState(false);
   const [focused, setFocused] = useState(false);
   const statusId = useId();
+  const keyboardHintId = useId();
+  const errorId = useId();
+  const attachmentErrorId = useId();
   const counterId = useId();
   const cloudNoteId = useId();
   const attachmentInputId = useId();
@@ -249,6 +252,7 @@ export function MessageComposer({
 
   const drop = useFileDropZone({ disabled: !onAddAttachments, onFiles: stageFiles });
 
+  const runtimeNotice = runtimeStatus?.tone === "starting" || runtimeStatus?.tone === "failed" ? runtimeStatus : null;
   const status = modelBusy && !isGenerating ? "Saving model settings…" : phase === "starting"
     ? "Starting response…"
     : phase === "stopping"
@@ -259,20 +263,15 @@ export function MessageComposer({
         ? generationElsewhere ? "Generating in another thread" : "Generating…"
         : phase === "unavailable"
           ? provider && runtimeMessage ? "" : runtimeMessage ?? "The local runtime is unavailable."
-          : focused
-            ? "Enter to send · Shift+Enter for a new line"
-            : "";
-  // The keyboard hint follows focus, so it appears the moment any toolbar
-  // control is pressed. Marked separately so narrow layouts can drop it: there
-  // it would claim a row mid-click and shift the control out from under the
-  // pointer before the click lands.
-  const statusIsKeyboardHint = phase === "ready" && !modelBusy && focused;
+          : runtimeNotice?.detail ?? "";
+  const showKeyboardHint = phase === "ready" && !modelBusy && focused;
+  const attachmentsDisabled = attachmentsBusy || !onAddAttachments;
 
   return (
     <div className="composer-area">
       {error && (
         <div className="composer-error" role="alert">
-          <span className="composer-error-copy">{error}</span>
+          <span className="composer-error-copy" id={errorId}>{error}</span>
           <span className="composer-error-actions">
             {onRetry && <button className="button button-quiet" type="button" disabled={modelBusy} onClick={() => { void Promise.resolve(onRetry()).finally(returnFocus); }}>Retry last message</button>}
             {onDismissError && <button className="button button-quiet" type="button" onClick={onDismissError}>Dismiss</button>}
@@ -319,8 +318,11 @@ export function MessageComposer({
                       type="button"
                       aria-label={`Remove ${attachment.filename}`}
                       title={`Remove ${attachment.filename}`}
-                      onClick={() => onRemoveAttachment?.(attachment.attachment_id)}
-                      disabled={attachmentsBusy}
+                      onClick={() => {
+                        onRemoveAttachment?.(attachment.attachment_id);
+                        returnFocus();
+                      }}
+                      disabled={attachmentsBusy || !onRemoveAttachment}
                     >
                       <X size={13} aria-hidden="true" />
                     </button>
@@ -338,7 +340,14 @@ export function MessageComposer({
               rows={1}
               maxLength={MAX_MESSAGE_LENGTH}
               enterKeyHint="send"
-              aria-describedby={[statusId, provider && cloudNoteId, showCounter && counterId].filter(Boolean).join(" ")}
+              aria-describedby={[
+                statusId,
+                provider && cloudNoteId,
+                error && errorId,
+                (attachmentError || imageInputBlocked) && attachmentErrorId,
+                phase === "ready" && !modelBusy && keyboardHintId,
+                showCounter && counterId,
+              ].filter(Boolean).join(" ")}
               placeholder={phase === "unavailable" && !provider ? "Write a message while the local runtime reconnects" : "Message Cortex"}
               onChange={(event) => onValueChange(event.target.value)}
               onKeyDown={handleKeyDown}
@@ -349,14 +358,14 @@ export function MessageComposer({
           </div>
 
           {(attachmentError || imageInputBlocked) && (
-            <div className="composer-inline-alert" role="alert">
+            <div className="composer-inline-alert" id={attachmentErrorId} role="alert">
               <span>{attachmentError ?? imageInputBlocked}</span>
             </div>
           )}
 
           <div className="composer-toolbar">
             <div className="composer-toolbar-leading">
-              <label className={`composer-attach-control${attachmentsBusy ? " composer-attach-control-busy" : ""}`} htmlFor={attachmentInputId} title="Attach images or documents">
+              <label className={`composer-attach-control${attachmentsBusy ? " composer-attach-control-busy" : ""}${attachmentsDisabled ? " composer-attach-control-disabled" : ""}`} htmlFor={attachmentInputId} title="Attach images or documents">
                 {attachmentsBusy ? <LoaderCircle size={15} className="composer-control-spinner" aria-hidden="true" /> : <Paperclip size={15} aria-hidden="true" />}
                 <span className="sr-only">Attach images or documents</span>
                 <input
@@ -366,7 +375,7 @@ export function MessageComposer({
                   multiple
                   accept={ATTACHMENT_ACCEPT}
                   onChange={handleAttachmentChange}
-                  disabled={attachmentsBusy || !onAddAttachments}
+                  disabled={attachmentsDisabled}
                 />
               </label>
               <div className="composer-model-control">
@@ -380,13 +389,6 @@ export function MessageComposer({
                   disabled={controlsLocked || modelBusy}
                   runtimeStatus={runtimeStatus}
                 />
-                {/* Quiet states live in the picker's dot and tooltip; only a
-                    runtime that is busy or broken earns words in the toolbar. */}
-                {(runtimeStatus?.tone === "starting" || runtimeStatus?.tone === "failed") && (
-                  <span className={`runtime-badge runtime-badge-${runtimeStatus.tone}`} title={runtimeStatus.detail ?? undefined}>
-                    {runtimeStatus.label}
-                  </span>
-                )}
               </div>
               {onGenerationOptionsChange && (
                 <GenerationParamsPopover
@@ -400,8 +402,12 @@ export function MessageComposer({
             </div>
 
             <div className="composer-toolbar-trailing">
-              <span id={statusId} className={`composer-status${status ? " composer-status-visible" : ""}${statusIsKeyboardHint ? " composer-status-hint" : ""}`} role="status" aria-live="polite" aria-atomic="true" title={status || undefined}>
-                {status}
+              {/* Keep the hint mounted and reserve its space at roomy widths.
+                  Focus must never move a control between pointer down and up.
+                  Narrow containers hide it visually; the input still exposes
+                  the instructions through its accessible description. */}
+              <span id={keyboardHintId} className="composer-keyboard-hint" data-visible={showKeyboardHint || undefined}>
+                Enter to send · Shift+Enter for a new line
               </span>
               {showCounter && <span id={counterId} className="composer-counter">{remaining.toLocaleString()} left</span>}
               {isGenerating ? (
@@ -427,6 +433,15 @@ export function MessageComposer({
                 </button>
               )}
             </div>
+          </div>
+          <div id={statusId} className={`composer-feedback${status || runtimeNotice ? " composer-feedback-visible" : ""}`} role="status" aria-live="polite" aria-atomic="true">
+            {runtimeNotice && (
+              <span className={`runtime-badge runtime-badge-${runtimeNotice.tone}`} title={runtimeNotice.detail ?? undefined}>
+                {runtimeNotice.label}
+              </span>
+            )}
+            {runtimeNotice && status && " "}
+            {status && <span className="composer-status">{status}</span>}
           </div>
         </div>
       </form>
