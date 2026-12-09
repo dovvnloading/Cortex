@@ -354,7 +354,7 @@ describe("SettingsPanel", () => {
 
     const download = screen.getByRole("button", { name: "Download model" });
     expect(download).toBeDisabled();
-    expect(screen.getByRole("status")).toHaveTextContent("Save the folder setting before downloading");
+    expect(screen.getByText(/Save the folder setting before downloading/)).toHaveAttribute("role", "status");
     expect(onDownloadGGUF).not.toHaveBeenCalled();
   });
   it("does not read a cleared number field as zero", async () => {

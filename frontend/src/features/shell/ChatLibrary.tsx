@@ -152,7 +152,7 @@ export function ChatLibrary({
                   <span className="chat-group-name">{group.name}</span>
                   <span className="chat-group-count">{groupChats.length}</span>
                 </button>
-                <div className="chat-row-actions">
+                <div className="chat-row-actions chat-group-actions" role="group" aria-label={`Actions for group ${group.name}`}>
                   <button
                     className="history-action"
                     type="button"
@@ -259,6 +259,7 @@ function ChatRow({
   onMove: (groupId: string | null) => void;
 }) {
   const [menuOpen, setMenuOpen] = useState(false);
+  const dateId = useId();
   const title = displayChatTitle(chat.title);
 
   return (
@@ -269,11 +270,12 @@ function ChatRow({
         title={title}
         onClick={onSelect}
         aria-current={active ? "page" : undefined}
+        aria-describedby={date ? dateId : undefined}
       >
         <span className="chat-row-title">{title}</span>
       </button>
-      {date && <time className="chat-row-date" dateTime={date.toISOString()} title={fullDate.format(date)}>{rowDate.format(date)}</time>}
-      <div className="chat-row-actions">
+      {date && <time className="chat-row-date" id={dateId} dateTime={date.toISOString()} title={fullDate.format(date)}>{rowDate.format(date)}</time>}
+      <div className="chat-row-actions" role="group" aria-label={`Actions for ${title}`}>
         <MoveToGroupMenu
           chat={chat}
           groups={groups}
@@ -382,6 +384,9 @@ function MoveToGroupMenu({
     const items = getEnabledMenuItems(menuRef.current);
     if (event.key === "Escape") {
       event.preventDefault();
+      // This menu owns the first Escape; the compact history dialog behind it
+      // must remain open until a subsequent keypress.
+      event.stopPropagation();
       closeFromKeyboard();
       return;
     }
@@ -538,6 +543,7 @@ function GroupNameDialog({
   const [name, setName] = useState(initialValue);
   const [busy, setBusy] = useState(false);
   const [pending, setPending] = useState(pendingName);
+  const nameRef = useRef<HTMLInputElement>(null);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -555,7 +561,7 @@ function GroupNameDialog({
 
   return (
     <Dialog.Root open onOpenChange={(next) => { if (!next && !busy) onClose(); }}>
-      <DialogContent>
+      <DialogContent initialFocus={nameRef}>
         <Dialog.Title>{title}</Dialog.Title>
         <form onSubmit={submit} className="stack-lg">
           {pending && (
@@ -580,10 +586,10 @@ function GroupNameDialog({
           )}
           <label className="field-label" htmlFor="group-name">Group name
             <input
+              ref={nameRef}
               id="group-name"
               value={name}
               onChange={(event) => setName(event.target.value)}
-              autoFocus
               maxLength={120}
               placeholder="Research"
               disabled={busy}
